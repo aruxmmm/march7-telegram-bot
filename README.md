@@ -54,12 +54,16 @@
 3. **绑定 Key（可选）**：私聊机器人发送 `/setkey groq gsk_你的Key`。
 4. **开始聊天**：直接发消息，开始聊天吧！
 
+## 🧩 版本演化史
 
 <img width="579" height="760" alt="屏幕截图 2026-04-05 170816" src="https://github.com/user-attachments/assets/240c01b0-cd30-48db-b298-597761b25392" />
 
 <img width="765" height="827" alt="image" src="https://github.com/user-attachments/assets/041ce035-c3a5-4fb0-aef9-8897b11d015c" />
 
 <img width="1069" height="654" alt="image" src="https://github.com/user-attachments/assets/982d1d72-1242-4bc5-b0c6-6dd4440b64aa" />
+
+<img width="1056" height="645" alt="b30d6732026c69d603f0e7cdafd1e21bb7f6a3d43b6017e6b82b47023f6c94ef" src="https://github.com/user-attachments/assets/9e839923-ccdf-44e8-b5c7-fd4a0a48d053" />
+
 
 
 ---
