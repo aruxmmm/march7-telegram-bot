@@ -31,6 +31,20 @@ def set_prompt_name(user_id, prompt_name):
         user_prompt[user_id] = prompt_name
 
 
+def get_model_name(user_id):
+    """获取用户选择的模型，优先读取内存缓存，未命中时从数据库加载。"""
+    if user_id in user_model:
+        return user_model[user_id]
+    try:
+        model = db_get_user_model(user_id)
+        if model:
+            user_model[user_id] = model
+            return model
+    except Exception:
+        pass
+    return "fast"
+
+
 def get_state(user_id):
     """获取用户状态，优先从数据库读取"""
     try:

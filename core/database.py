@@ -1,9 +1,21 @@
+import logging
 import os
+import queue
 import re
 import sqlite3 as _sqlite3
+import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+logger = logging.getLogger(__name__)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 USING_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
@@ -11,6 +23,73 @@ USING_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 if USING_POSTGRES:
     import psycopg
     from psycopg.rows import dict_row
+
+
+_PG_POOL_MAXSIZE = 4
+_PG_POOL_IDLE_PING_SECONDS = 15.0
+_pg_pool: queue.LifoQueue = queue.LifoQueue(maxsize=_PG_POOL_MAXSIZE)
+_db_init_lock = threading.Lock()
+_db_initialized = False
+_init_local = threading.local()
+
+
+def _create_pg_connection():
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row,
+        prepare_threshold=None,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=3,
+    )
+
+
+def _acquire_pg_connection():
+    now = time.monotonic()
+    while True:
+        try:
+            conn, last_used = _pg_pool.get_nowait()
+        except queue.Empty:
+            return _create_pg_connection()
+
+        if conn.closed or conn.broken:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            continue
+
+        if now - last_used > _PG_POOL_IDLE_PING_SECONDS:
+            try:
+                conn.execute("SELECT 1")
+                conn.rollback()
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+
+        return conn
+
+
+def _release_pg_connection(conn):
+    if conn is None:
+        return
+    try:
+        if conn.closed or conn.broken:
+            conn.close()
+            return
+        if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+            conn.rollback()
+        _pg_pool.put_nowait((conn, time.monotonic()))
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 class _PostgresCursor:
@@ -50,7 +129,8 @@ class _PostgresCursor:
 
 class _PostgresConnection:
     def __init__(self):
-        self._connection = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        self._connection = _acquire_pg_connection()
+        self._closed = False
         self.row_factory = None  # 与 sqlite3.Connection 的调用方式兼容
 
     def cursor(self):
@@ -59,8 +139,14 @@ class _PostgresConnection:
     def commit(self):
         return self._connection.commit()
 
+    def rollback(self):
+        return self._connection.rollback()
+
     def close(self):
-        return self._connection.close()
+        if self._closed:
+            return
+        self._closed = True
+        _release_pg_connection(self._connection)
 
 
 _sqlite_connect = _sqlite3.connect
@@ -68,6 +154,8 @@ _sqlite_connect = _sqlite3.connect
 
 def _connect(*args, **kwargs):
     if USING_POSTGRES:
+        if not _db_initialized and not getattr(_init_local, "running", False):
+            ensure_db_initialized()
         return _PostgresConnection()
     return _sqlite_connect(*args, **kwargs)
 
@@ -86,101 +174,136 @@ DB_PATH = _configured_db_path if _configured_db_path.is_absolute() else Path(__f
 
 def init_db():
     """初始化数据库表"""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    
-    # 用户 API Key 表
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_api_keys (
-            user_id BIGINT PRIMARY KEY,
-            groq_key TEXT,
-            gemini_key TEXT,
-            grok_key TEXT,
-            agnes_key TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # 数据库迁移：添加 grok_key 列（如果不存在）
-    if not USING_POSTGRES:
-        try:
-            cursor.execute("ALTER TABLE user_api_keys ADD COLUMN grok_key TEXT")
-        except sqlite3.OperationalError:
-            pass  # 列已存在，忽略错误
-        try:
-            cursor.execute("ALTER TABLE user_api_keys ADD COLUMN agnes_key TEXT")
-        except sqlite3.OperationalError:
-            pass  # 列已存在，忽略错误
+    global _db_initialized
+    _init_local.running = True
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+
+        # 用户 API Key 表
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_api_keys (
+                user_id BIGINT PRIMARY KEY,
+                groq_key TEXT,
+                gemini_key TEXT,
+                grok_key TEXT,
+                agnes_key TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # 数据库迁移：添加 grok_key / agnes_key 列（如果不存在）
+        if USING_POSTGRES:
+            cursor.execute("ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS grok_key TEXT")
+            cursor.execute("ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS agnes_key TEXT")
+        else:
+            try:
+                cursor.execute("ALTER TABLE user_api_keys ADD COLUMN grok_key TEXT")
+            except sqlite3.OperationalError:
+                pass  # 列已存在，忽略错误
+            try:
+                cursor.execute("ALTER TABLE user_api_keys ADD COLUMN agnes_key TEXT")
+            except sqlite3.OperationalError:
+                pass  # 列已存在，忽略错误
 
         # 用户使用记录表（用于统计总使用人数）
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id BIGINT PRIMARY KEY,
-            username TEXT,
-            first_name TEXT,
-            last_interaction TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            total_interactions INTEGER DEFAULT 0,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id BIGINT PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                last_interaction TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                total_interactions INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-    # 用户 API 提供商选择表
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_api_provider (
-            user_id BIGINT PRIMARY KEY,
-            provider TEXT DEFAULT 'groq',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # 用户状态表
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_state (
-            user_id BIGINT PRIMARY KEY,
-            affinity INTEGER DEFAULT 80,
-            emotion TEXT DEFAULT '开心',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # 用户模型选择表
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_model (
-            user_id BIGINT PRIMARY KEY,
-            model TEXT DEFAULT 'fast',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # 用户对话记忆表（按 prompt 划分）
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_memory_prompt (
-            user_id BIGINT,
-            prompt_name TEXT DEFAULT 'march7',
-            memory_text TEXT DEFAULT '',
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY(user_id, prompt_name)
-        )
-    """)
-    
-    # 用户 Prompt 选择表（用于多 prompt 切换）
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS user_prompt (
-            user_id BIGINT PRIMARY KEY,
-            prompt_name TEXT DEFAULT 'march7',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    # 将旧版本未初始化的好感度迁移到新的默认值；已累积的数值保持不变。
-    cursor.execute("UPDATE user_state SET affinity = 80 WHERE affinity = 0")
-    conn.commit()
-    conn.close()
-    print(f"✓ 数据库初始化成功: {DB_PATH}")
+        # 用户 API 提供商选择表
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_api_provider (
+                user_id BIGINT PRIMARY KEY,
+                provider TEXT DEFAULT 'groq',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # 用户状态表
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_state (
+                user_id BIGINT PRIMARY KEY,
+                affinity INTEGER DEFAULT 80,
+                emotion TEXT DEFAULT '开心',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # 用户模型选择表
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_model (
+                user_id BIGINT PRIMARY KEY,
+                model TEXT DEFAULT 'fast',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # 用户对话记忆表（按 prompt 划分）
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_memory_prompt (
+                user_id BIGINT,
+                prompt_name TEXT DEFAULT 'march7',
+                memory_text TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(user_id, prompt_name)
+            )
+        """)
+
+        # 用户 Prompt 选择表（用于多 prompt 切换）
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_prompt (
+                user_id BIGINT PRIMARY KEY,
+                prompt_name TEXT DEFAULT 'march7',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # 将旧版本未初始化的好感度迁移到新的默认值；已累积的数值保持不变。
+        cursor.execute("UPDATE user_state SET affinity = 80 WHERE affinity = 0")
+        conn.commit()
+        conn.close()
+        _db_initialized = True
+        if USING_POSTGRES:
+            print("✓ 数据库初始化成功 (PostgreSQL)")
+        else:
+            print(f"✓ 数据库初始化成功: {DB_PATH}")
+    finally:
+        _init_local.running = False
+
+
+def ensure_db_initialized():
+    """确保数据库表已在进程内初始化（线程安全，支持故障恢复后延迟建表）。"""
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if not _db_initialized:
+            init_db()
+
+
+def ping_db() -> bool:
+    """执行轻量查询保活并探测数据库连通性，避免 Supabase 免费版因无活动而休眠。"""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1")
+        cursor.fetchone()
+        conn.close()
+        return True
+    except Exception as exc:
+        logger.warning("数据库保活/连通性探测失败: %s", exc)
+        return False
 
 # ==================== API Keys 操作 ====================
 
@@ -323,21 +446,21 @@ def get_user_state(user_id):
 
 def update_user_state(user_id, affinity=None, emotion=None):
     """更新用户状态"""
+    if affinity is None or emotion is None:
+        current_state = get_user_state(user_id)
+        if affinity is None:
+            affinity = current_state['affinity']
+        if emotion is None:
+            emotion = current_state['emotion']
+
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    
-    current_state = get_user_state(user_id)
-    
-    if affinity is None:
-        affinity = current_state['affinity']
-    if emotion is None:
-        emotion = current_state['emotion']
-    
+
     cursor.execute("""
         INSERT OR REPLACE INTO user_state (user_id, affinity, emotion, updated_at)
         VALUES (?, ?, ?, ?)
     """, (user_id, affinity, emotion, datetime.now()))
-    
+
     conn.commit()
     conn.close()
 
@@ -492,7 +615,7 @@ def load_all_users_from_db():
             UNION SELECT user_id FROM user_state
             UNION SELECT user_id FROM user_memory_prompt
             UNION SELECT user_id FROM user_model
-        )
+        ) AS all_users
     """)
     
     user_ids = [row["user_id"] if USING_POSTGRES else row[0] for row in cursor.fetchall()]
@@ -594,8 +717,11 @@ def get_user_interaction_stats(user_id: int):
         return dict(row)
     return {"total_interactions": 0, "last_interaction": None}
 
-# 启动时自动初始化数据库并执行幂等迁移
-init_db()
+# 启动时自动初始化数据库并执行幂等迁移（短暂不可用时仅告警，后续请求自动重试）
+try:
+    init_db()
+except Exception as exc:
+    logger.warning("启动时初始化数据库失败，将在后续请求中自动重试: %s", exc)
 
 
 # 向后兼容的旧接口名（保持现有代码不变）

@@ -1,6 +1,6 @@
 from openai import OpenAI
 from google import genai
-from core.state import user_model, get_state, apply_model_state_update
+from core.state import user_model, get_state, apply_model_state_update, get_model_name
 from core.memory import get_memory
 from config import (
     GROQ_API_KEY,
@@ -238,7 +238,7 @@ def _build_reply_context(user_input, user_id, use_memory, image_data):
         memory = memory[-2000:]
 
     # ===== 2. 模型配置 =====
-    model_key = user_model.get(user_id, "fast")
+    model_key = get_model_name(user_id)
 
     if model_key in DEFAULT_MODELS:
         model_key = DEFAULT_MODELS[model_key]

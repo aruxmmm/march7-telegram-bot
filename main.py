@@ -190,16 +190,43 @@ def _enable_webhook_health_routes():
     PTB 内置的 Tornado 服务默认只注册 /{token} 这一条 webhook 路由（且只收 POST），
     其余路径全 404。Render 的部署校验/健康检查需要一个返回 200 的端点，
     所以在起服务前把补丁注入进去。
+    同时按节流间隔异步触发一次轻量的 SELECT 1，防止 Supabase 免费版因长期无查询而休眠。
     """
     import telegram.ext._updater as _updater
     from tornado.web import RequestHandler
+    from core.database import ping_db
 
     if getattr(_updater, "_march7_health_patched", False):
         return
     _OrigApp = _updater.WebhookAppClass
+    keepalive_interval = max(60, int(os.environ.get("DB_KEEPALIVE_INTERVAL_SECONDS", "3600")))
+    ping_state = {"last_ping": 0.0, "in_flight": False}
+
+    def _run_background_db_ping():
+        try:
+            ping_db()
+        finally:
+            ping_state["in_flight"] = False
 
     class _HealthCheckHandler(RequestHandler):
-        def get(self):
+        async def get(self):
+            if self.get_query_argument("db", None) == "1":
+                ok = await asyncio.to_thread(ping_db)
+                ping_state["last_ping"] = time.monotonic()
+                if ok:
+                    self.set_status(200)
+                    self.write("ok (db=up)")
+                else:
+                    self.set_status(503)
+                    self.write("degraded (db=down)")
+                return
+
+            now = time.monotonic()
+            if not ping_state["in_flight"] and (now - ping_state["last_ping"]) >= keepalive_interval:
+                ping_state["in_flight"] = True
+                ping_state["last_ping"] = now
+                asyncio.get_running_loop().run_in_executor(None, _run_background_db_ping)
+
             self.set_status(200)
             self.write("ok")
 
