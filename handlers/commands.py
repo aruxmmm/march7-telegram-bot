@@ -6,10 +6,9 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotComm
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 from telegram.error import BadRequest
-from core.state import get_state, user_model, user_state, get_prompt_name, set_prompt_name
-from core.memory import memory_db
-from core.memory import get_memory
-from core.memory import update_memory
+from core.state import get_state, user_model, user_state, get_prompt_name, set_prompt_name, get_model_name
+from core.search import is_gemini_live_search_model
+from core.memory import memory_db, get_memory, get_long_memory, update_memory, clear_long_memory
 from config import user_keys
 from config import MODEL_LIST, DEFAULT_MODELS, refresh_ollama_models
 from handlers.help import help_cmd
@@ -115,13 +114,15 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("「提问也要带上内容哦，不然本姑娘猜不到呢！」")
         return
     
-    from handlers.chat import _send_contextual_sticker, stream_reply_text
+    from handlers.chat import _send_contextual_sticker, send_fallback_notice, stream_reply_text
+    fallback_events = []
     reply_text, sticker_index = await stream_reply_text(
         update,
         context,
         user_input,
         update.message.from_user.id,
         use_memory=False,
+        on_fallback=fallback_events.append,
     )
     # 模型输出属于不可信文本；不用 HTML 解析，避免 '<'、'&' 等字符导致发送失败。
     sent_message = await update.message.reply_text(f"[单次提问]\n{reply_text}")
@@ -132,6 +133,13 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sent_message.message_id,
             sticker_index,
         )
+        if fallback_events:
+            await send_fallback_notice(
+                context.bot,
+                update.effective_chat.id,
+                update.effective_chat.type == "private",
+                fallback_events[-1],
+            )
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from core.memory import clear_memory
@@ -146,20 +154,31 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if DB_AVAILABLE:
         from core.database import clear_user_memory, update_user_state
         clear_memory(user_id)
+        clear_long_memory(user_id)
         update_user_state(user_id, 80, "开心")
+    else:
+        clear_long_memory(user_id)
     await update.message.reply_text("(清空了相册) 「呼...虽然有点舍不得，但我们要重新开始咯！」")
 
 
 async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """查看当前角色对应的对话记忆。"""
+    """查看当前角色对应的近期对话记忆与长期档案。"""
     user_id = update.message.from_user.id
     memory = get_memory(user_id)
-    if not memory or memory == "（这是本姑娘和你的新冒险！）":
+    long_memory = get_long_memory(user_id)
+    has_short = bool(memory and memory != "（这是本姑娘和你的新冒险！）")
+    if not has_short and not long_memory:
         await update.message.reply_text("「我们还没有共同记忆呢，先聊几句吧～」")
         return
 
+    parts = []
+    if long_memory:
+        parts.append(f"<b>长期档案（剧情进度与偏好）</b>\n<pre>{escape(long_memory[-1200:])}</pre>")
+    if has_short:
+        parts.append(f"<b>近期对话记忆</b>\n<pre>{escape(memory[-2400:])}</pre>")
+
     await update.message.reply_text(
-        f"<b>当前记忆</b>\n\n<pre>{escape(memory[-3500:])}</pre>",
+        "\n\n".join(parts),
         parse_mode=ParseMode.HTML
     )
 
@@ -196,6 +215,16 @@ async def resetquota_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             del user_keys[user_id]
     await update.message.reply_text("(清空了私密配置) 「所有个人密钥已删除，现在使用公共额度啦～」")
 
+
+async def clearcache_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """清空前置 Wiki/剧情百科缓存，使后续对话重新在线查询最新资料。"""
+    if DB_AVAILABLE:
+        from core.database import clear_lore_cache
+        await asyncio.to_thread(clear_lore_cache)
+    await update.message.reply_text(
+        "（把小本本翻到全新的一页）「好咧！旧的剧情百科缓存已经清空啦，下次聊到新名词我会重新去查最新资料哦～」"
+    )
+
 def prettify_model_name(model_name: str) -> str:
     parts = model_name.split("-")
     formatted = []
@@ -209,32 +238,43 @@ def prettify_model_name(model_name: str) -> str:
     return " ".join(formatted)
 
 
+def _persist_model_choice(user_id: int, selected_model: str, provider: str) -> None:
+    if DB_AVAILABLE:
+        from core.database import set_user_model, set_user_api_provider
+        set_user_model(user_id, selected_model)
+        set_user_api_provider(user_id, provider)
+    else:
+        from config import user_api_provider
+        user_api_provider[user_id] = provider
+
+
 async def model_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    refresh_ollama_models()
-    from config import MODEL_LIST, DEFAULT_MODELS
-    
+    from config import MODEL_LIST
+
     user_id = update.message.from_user.id
-    
+
     if not context.args:
-        help_text, reply_markup = build_provider_menu(user_id)
+        help_text, reply_markup = await asyncio.to_thread(build_provider_menu, user_id)
         await update.message.reply_text(
             help_text,
             parse_mode=ParseMode.HTML,
             reply_markup=reply_markup
         )
         return
-    
+
     m = context.args[0].lower()
     if m in MODEL_LIST:
         user_model[user_id] = m
-        if DB_AVAILABLE:
-            from core.database import set_user_model
-            set_user_model(user_id, m)
         api_type = MODEL_LIST[m]["api"]
         real_model = MODEL_LIST[m]["model"]
-        await update.message.reply_text(
-            f"切换成功！本姑娘现在用 {api_type.upper()} 的 <b>{m}</b>（{real_model}）模式呢～",
-            parse_mode=ParseMode.HTML
+        capability = _describe_model_capability(api_type, real_model)
+        await asyncio.gather(
+            asyncio.to_thread(_persist_model_choice, user_id, m, api_type),
+            update.message.reply_text(
+                f"切换成功！本姑娘现在用 {api_type.upper()} 的 <b>{m}</b>（{real_model}）模式呢～\n"
+                f"💡 联网/剧情能力：{capability}",
+                parse_mode=ParseMode.HTML
+            ),
         )
     else:
         await update.message.reply_text("「本姑娘还没装那个模型呢！用 /model 查看可用的哦～」")
@@ -333,23 +373,40 @@ def build_prompt_menu(user_id: int):
     return help_text, InlineKeyboardMarkup(keyboard)
 
 
+def _describe_model_capability(provider: str, model_name: str) -> str:
+    if is_gemini_live_search_model(provider, model_name):
+        return "实时全网搜索 + 前置 Wiki 路由 + 词条数据库缓存"
+    return "前置 Wiki 路由 + 词条数据库缓存（如需实时全网搜索可切回 Gemini）"
+
+
 def build_provider_menu(user_id: int):
-    current_model_key = user_model.get(user_id, "fast")
+    current_model_key = get_model_name(user_id)
     current_real_model = DEFAULT_MODELS.get(current_model_key, current_model_key)
-    current_api = MODEL_LIST.get(current_real_model, MODEL_LIST["groq_fast"])["api"].upper()
-    current_model_name = prettify_model_name(MODEL_LIST.get(current_real_model, MODEL_LIST["groq_fast"])["model"])
+    fallback_key = DEFAULT_MODELS.get("fast", "gemini_fast")
+    model_info = MODEL_LIST.get(current_real_model, MODEL_LIST.get(fallback_key, MODEL_LIST["gemini_fast"]))
+    current_api = model_info["api"].upper()
+    current_raw_model = model_info["model"]
+    current_model_name = prettify_model_name(current_raw_model)
+    capability_note = (
+        "🌐 实时全网搜索 + 前置 Wiki 路由 + 词条缓存"
+        if is_gemini_live_search_model(model_info["api"], current_raw_model)
+        else "📚 前置 Wiki 路由 + 词条数据库缓存"
+    )
 
     help_text = (
         "请选择希望使用的 API 供应商：\n\n"
-        f"当前模型：<b>{current_api} {current_model_name}</b>\n\n"
-       
+        f"当前模型：<b>{current_api} {current_model_name}</b>\n"
+        f"当前能力：{capability_note}\n\n"
+        "💡 <b>模型能力提示：</b>\n"
+        "• <b>Gemini</b>（默认）：支持<b>实时上网</b>聊最新情报，同时自带前置 Wiki 路由与词条缓存。\n"
+        "• <b>其他模型</b>（Groq / Grok / Agnes / Ollama）：不直连实时搜索引擎，但会自动通过<b>前置 Wiki 路由 + 数据库缓存</b>补全游戏新剧情与专有名词。"
     )
     keyboard = [
-        [InlineKeyboardButton("Groq", callback_data="model_api:groq")],
-        [InlineKeyboardButton("Gemini", callback_data="model_api:gemini")],
-        [InlineKeyboardButton("Grok", callback_data="model_api:grok")],
-        [InlineKeyboardButton("Agnes AI", callback_data="model_api:agnes")],
-        [InlineKeyboardButton("Ollama（本地）", callback_data="model_api:ollama")],
+        [InlineKeyboardButton("Gemini（默认 · 实时联网）", callback_data="model_api:gemini")],
+        [InlineKeyboardButton("Groq（Wiki 路由 + 缓存）", callback_data="model_api:groq")],
+        [InlineKeyboardButton("Grok（Wiki 路由 + 缓存）", callback_data="model_api:grok")],
+        [InlineKeyboardButton("Agnes AI（Wiki 路由 + 缓存）", callback_data="model_api:agnes")],
+        [InlineKeyboardButton("Ollama（本地 · Wiki 路由 + 缓存）", callback_data="model_api:ollama")],
         [InlineKeyboardButton("取消 ❌", callback_data="model_cancel")],
     ]
     return help_text, InlineKeyboardMarkup(keyboard)
@@ -362,14 +419,29 @@ def build_model_menu(provider: str):
     if not filtered:
         return None, None
 
+    if provider == "gemini":
+        provider_hint = (
+            "💡 标有 🌐 的 Gemini 系列支持<b>实时全网搜索 + 前置 Wiki 路由 + 数据库缓存</b>；"
+            "Gemma 系列仅使用前置 Wiki 路由与数据库缓存。"
+        )
+    else:
+        provider_hint = (
+            "💡 该系列不支持原生实时联网，但会自动使用<b>前置 Wiki 路由 + 数据库词条缓存</b>来理解游戏新剧情；"
+            "需要实时全网搜索时可切换回 Gemini。"
+        )
+
     help_text = (
         f"已选择 <b>{provider.upper()}</b>，现在请选择具体模型：\n\n"
-        "点击想用的型号。"
+        f"{provider_hint}"
     )
-    keyboard = [
-        [InlineKeyboardButton(prettify_model_name(MODEL_LIST[k]["model"]), callback_data=f"model_select:{k}")]
-        for k in filtered
-    ]
+    keyboard = []
+    for k in filtered:
+        raw_model = MODEL_LIST[k]["model"]
+        label = prettify_model_name(raw_model)
+        if provider == "gemini":
+            badge = "🌐 " if is_gemini_live_search_model(provider, raw_model) else "📚 "
+            label = f"{badge}{label}"
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"model_select:{k}")])
     keyboard.append([
         InlineKeyboardButton("返回 API 选择", callback_data="model_back"),
         InlineKeyboardButton("取消 ❌", callback_data="model_cancel")
@@ -397,13 +469,16 @@ async def model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "model_back":
-        help_text, reply_markup = build_provider_menu(query.from_user.id)
+        help_text, reply_markup = await asyncio.to_thread(build_provider_menu, query.from_user.id)
         await query.edit_message_text(help_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
         return
 
     if data.startswith("model_api:"):
         provider = data.split(":", 1)[1]
-        help_text, reply_markup = build_model_menu(provider)
+        if provider == "ollama":
+            help_text, reply_markup = await asyncio.to_thread(build_model_menu, provider)
+        else:
+            help_text, reply_markup = build_model_menu(provider)
         if help_text is None:
             await query.edit_message_text("这个 API 目前没有可选的模型了。")
             return
@@ -418,21 +493,19 @@ async def model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         user_id = query.from_user.id
         user_model[user_id] = selected_model
-        if DB_AVAILABLE:
-            from core.database import set_user_model, set_user_api_provider
-            set_user_model(user_id, selected_model)
-            set_user_api_provider(user_id, MODEL_LIST[selected_model]["api"])
-        else:
-            from config import user_api_provider
-            user_api_provider[user_id] = MODEL_LIST[selected_model]["api"]
-
-        api_type = MODEL_LIST[selected_model]["api"].upper()
+        raw_api = MODEL_LIST[selected_model]["api"]
+        api_type = raw_api.upper()
         real_model = MODEL_LIST[selected_model]["model"]
         readable = prettify_model_name(real_model)
+        capability = _describe_model_capability(raw_api, real_model)
 
-        await query.edit_message_text(
-            f"切换成功！本姑娘现在用 {api_type} 的 <b>{readable}</b> 模式啦～",
-            parse_mode=ParseMode.HTML
+        await asyncio.gather(
+            asyncio.to_thread(_persist_model_choice, user_id, selected_model, raw_api),
+            query.edit_message_text(
+                f"切换成功！本姑娘现在用 {api_type} 的 <b>{readable}</b> 模式啦～\n"
+                f"💡 联网/剧情能力：{capability}",
+                parse_mode=ParseMode.HTML
+            ),
         )
         return
 

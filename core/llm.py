@@ -1,7 +1,12 @@
 from openai import OpenAI
 from google import genai
 from core.state import user_model, get_state, apply_model_state_update, get_model_name
-from core.memory import get_memory
+from core.memory import get_memory, get_long_memory
+from core.search import (
+    execute_web_search_tool,
+    is_gemini_live_search_model,
+    retrieve_lore_context,
+)
 from config import (
     GROQ_API_KEY,
     GEMINI_API_KEY,
@@ -12,10 +17,12 @@ from config import (
     OLLAMA_BASE_URL,
     MODEL_LIST,
     DEFAULT_MODELS,
-    user_keys
+    user_keys,
+    user_api_provider,
 )
 import base64
 import importlib
+import json
 import logging
 import re
 from collections.abc import Callable, Iterable
@@ -100,10 +107,32 @@ def _finalize_generated_reply(
 
 # 数据库支持（可选）
 try:
-    from core.database import get_user_api_keys
+    from core.database import get_user_api_keys, set_user_model, set_user_api_provider
     DB_AVAILABLE = True
 except ImportError:
     DB_AVAILABLE = False
+
+
+def _has_personal_api_key(user_id, provider) -> bool:
+    if DB_AVAILABLE:
+        try:
+            keys = get_user_api_keys(user_id) or {}
+            return provider in keys and bool(keys[provider])
+        except Exception:
+            pass
+    keys = user_keys.get(user_id, {}) if isinstance(user_keys.get(user_id), dict) else {}
+    return provider in keys and bool(keys[provider])
+
+
+def _persist_auto_switched_model(user_id: int, model_key: str, provider: str) -> None:
+    user_model[user_id] = model_key
+    user_api_provider[user_id] = provider
+    if DB_AVAILABLE:
+        try:
+            set_user_model(user_id, model_key)
+            set_user_api_provider(user_id, provider)
+        except Exception as exc:
+            logger.debug("自动切换模型持久化失败: %s", exc)
 
 
 # =========================
@@ -172,6 +201,70 @@ def get_client(provider, api_key):
         raise ValueError(f"未知 provider: {provider}")
 
 
+def _build_fallback_candidates(primary_provider, primary_model_name, user_id):
+    """按配额与可用性生成回退模型列表（仅保留已配置 API Key 的候选项）。"""
+    candidates = []
+    if primary_provider == "gemini":
+        lite_key = "gemini_2_5_flash_lite"
+        lite_model = MODEL_LIST.get(lite_key, {}).get("model", "gemini-2.5-flash-lite")
+        if primary_model_name != lite_model:
+            candidates.append(("gemini", lite_model, lite_key, False))
+    for prov, key_name in (("agnes", "agnes_fast"), ("groq", "groq_fast")):
+        if prov == primary_provider:
+            continue
+        model_id = MODEL_LIST.get(key_name, {}).get("model")
+        if model_id and get_api_key(user_id, prov):
+            candidates.append((prov, model_id, key_name, False))
+    return candidates
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    err = str(exc).lower()
+    return any(
+        token in err
+        for token in (
+            "429",
+            "resource_exhausted",
+            "quota",
+            "rate_limit",
+            "rate limit",
+            "insufficient_quota",
+            "exceeded",
+            "billing",
+            "credit",
+            "balance",
+            "402",
+        )
+    )
+
+
+def _handle_fallback_success(
+    user_id: int,
+    primary_provider: str,
+    primary_model: str,
+    fb_provider: str,
+    fb_model: str,
+    fb_model_key: str,
+    primary_exc: Exception,
+    on_fallback: Callable[[dict], None] | None,
+) -> None:
+    is_quota = _is_quota_error(primary_exc)
+    has_personal = _has_personal_api_key(user_id, primary_provider)
+    _persist_auto_switched_model(user_id, fb_model_key, fb_provider)
+    if on_fallback:
+        on_fallback(
+            {
+                "primary_provider": primary_provider,
+                "primary_model": primary_model,
+                "used_provider": fb_provider,
+                "used_model": fb_model,
+                "used_model_key": fb_model_key,
+                "reason": "quota" if is_quota else "error",
+                "has_personal_key": has_personal,
+            }
+        )
+
+
 # =========================
 # ✨ 主函数
 # =========================
@@ -183,6 +276,7 @@ def generate_reply(
     image_mime_type="image/jpeg",
     state_baseline=None,
     on_sticker: Callable[[int], None] | None = None,
+    on_fallback: Callable[[dict], None] | None = None,
 ):
     provider, model_name, system_prompt, user_prompt = _build_reply_context(
         user_input,
@@ -208,22 +302,41 @@ def generate_reply(
 
     except Exception as e:
         # ===== fallback =====
-        if provider != "groq":
+        for fb_provider, fb_model, fb_key, fb_search in _build_fallback_candidates(
+            provider, model_name, user_id
+        ):
             try:
                 reply_text = call_model(
-                    "groq",
-                    MODEL_LIST["groq_fast"]["model"],
+                    fb_provider,
+                    fb_model,
                     user_id,
                     system_prompt,
                     user_prompt,
                     image_data,
                     image_mime_type,
+                    enable_live_search=fb_search,
+                )
+                _handle_fallback_success(
+                    user_id,
+                    provider,
+                    model_name,
+                    fb_provider,
+                    fb_model,
+                    fb_key,
+                    e,
+                    on_fallback,
                 )
                 return _finalize_generated_reply(
                     reply_text, user_id, state_baseline, on_sticker, user_input
                 )
             except Exception:
-                logger.exception("Groq fallback failed after the primary model failed")
+                logger.exception(
+                    "Fallback (%s/%s) failed after primary model (%s/%s) failed",
+                    fb_provider,
+                    fb_model,
+                    provider,
+                    model_name,
+                )
 
         return handle_error(e)
 
@@ -243,7 +356,8 @@ def _build_reply_context(user_input, user_id, use_memory, image_data):
     if model_key in DEFAULT_MODELS:
         model_key = DEFAULT_MODELS[model_key]
 
-    config = MODEL_LIST.get(model_key, MODEL_LIST["groq_fast"])
+    fallback_key = DEFAULT_MODELS.get("fast", "gemini_fast")
+    config = MODEL_LIST.get(model_key, MODEL_LIST.get(fallback_key, MODEL_LIST["gemini_fast"]))
 
     provider = config["api"]
     model_name = config["model"]
@@ -261,6 +375,46 @@ def _build_reply_context(user_input, user_id, use_memory, image_data):
             system_prompt = prompt_mod.get_prompt(state, memory, "")
         except Exception as e:
             raise e
+    # ===== 4. 长期记忆档案（剧情进度与防剧透边界）=====
+    if use_memory:
+        try:
+            long_memory = get_long_memory(user_id)
+            if long_memory:
+                system_prompt += (
+                    "\n\n【长期档案（用户剧情进度、偏好与防剧透边界）】\n"
+                    f"{long_memory}\n"
+                    "请记住以上进度与偏好；若其中注明用户尚未游玩到某章节，严禁主动剧透后续反转。"
+                )
+        except Exception as exc:
+            logger.debug("读取长期记忆失败，已跳过: %s", exc)
+
+    # ===== 5. 前置 Wiki / 词库知识路由 =====
+    is_default_media_prompt = bool(
+        image_data and user_input in ("请描述这张图片。", "用户发来一个贴纸，请结合图案自然回应。")
+    )
+    if not is_default_media_prompt:
+        try:
+            lore_context = retrieve_lore_context(
+                user_input=user_input,
+                memory=memory if use_memory else "",
+                user_id=user_id,
+                current_provider=provider,
+                current_model_name=model_name,
+                get_api_key_fn=get_api_key,
+                get_client_fn=get_client,
+            )
+            if lore_context:
+                system_prompt += lore_context
+        except Exception as exc:
+            logger.debug("前置知识检索异常，已跳过: %s", exc)
+
+    if provider in ("agnes", "grok", "groq"):
+        system_prompt += (
+            "\n\n【追搜工具】如果用户提到新版本剧情反转、新角色关系或设定，"
+            "且现有参考资料没有明确覆盖，请先调用 web_search_lore 工具查最新剧情与社区讨论后再回答，"
+            "不要直接拿旧设定反问或质疑用户。"
+        )
+
     if image_data:
         system_prompt += (
             "\n\n【图片回复】请遵循当前角色设定的性格和说话方式来观察、描述图片，"
@@ -294,6 +448,7 @@ def generate_reply_stream(
     image_mime_type="image/jpeg",
     state_baseline=None,
     on_sticker: Callable[[int], None] | None = None,
+    on_fallback: Callable[[dict], None] | None = None,
 ) -> str:
     """Generate a reply while forwarding text chunks as the model produces them."""
     provider, model_name, system_prompt, user_prompt = _build_reply_context(
@@ -321,73 +476,258 @@ def generate_reply_stream(
         )
 
     except Exception as e:
-        if provider != "groq":
+        for fb_provider, fb_model, fb_key, fb_search in _build_fallback_candidates(
+            provider, model_name, user_id
+        ):
             try:
                 on_reset()
                 reply_text = call_model_stream(
-                    "groq",
-                    MODEL_LIST["groq_fast"]["model"],
+                    fb_provider,
+                    fb_model,
                     user_id,
                     system_prompt,
                     user_prompt,
                     on_chunk,
                     image_data,
                     image_mime_type,
+                    enable_live_search=fb_search,
                 )
                 if not isinstance(reply_text, str):
                     raise TypeError("The fallback model returned a non-text response")
+                _handle_fallback_success(
+                    user_id,
+                    provider,
+                    model_name,
+                    fb_provider,
+                    fb_model,
+                    fb_key,
+                    e,
+                    on_fallback,
+                )
                 return _finalize_generated_reply(
                     reply_text, user_id, state_baseline, on_sticker, user_input
                 )
             except Exception:
-                logger.exception("Groq streaming fallback failed after the primary model failed")
+                logger.exception(
+                    "Streaming fallback (%s/%s) failed after primary model (%s/%s) failed",
+                    fb_provider,
+                    fb_model,
+                    provider,
+                    model_name,
+                )
 
         return handle_error(e)
+
+
+def _build_gemini_args(
+    model_name,
+    system_prompt,
+    user_prompt,
+    image_data=None,
+    image_mime_type="image/jpeg",
+    enable_live_search=True,
+):
+    """构建 Gemini generate_content / generate_content_stream 所需参数。"""
+    contents = system_prompt + "\n\n" + user_prompt
+    if image_data:
+        from google.genai import types
+        contents = [
+            contents,
+            types.Part.from_bytes(data=image_data, mime_type=image_mime_type),
+        ]
+
+    kwargs = {"model": model_name, "contents": contents}
+    if enable_live_search and is_gemini_live_search_model("gemini", model_name):
+        from google.genai import types
+        kwargs["config"] = types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())]
+        )
+    return kwargs
+
+
+_OPENAI_LORE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "web_search_lore",
+        "description": (
+            "联网检索《崩坏：星穹铁道》及其他游戏的最新主线剧情、版本活动、角色反转与玩家社区（米游社、B站、NGA等）讨论。"
+            "当现有参考资料缺少用户提到的新剧情或你不确定细节时调用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "简洁准确的中文搜索关键词，例如：崩坏星穹铁道 二相乐园 阿哈 归寂 成为星神 剧情解析",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+def _should_enable_openai_lore_tool(provider: str, user_id: int, enable_live_search: bool) -> bool:
+    if not enable_live_search or provider not in ("agnes", "grok", "groq"):
+        return False
+    try:
+        return bool(get_api_key(user_id, "gemini"))
+    except Exception:
+        return False
+
+
+def _build_openai_kwargs(provider: str, model_name: str, messages: list, stream: bool = False, attach_tools: bool = False) -> dict:
+    kwargs = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": 0.8,
+    }
+    if stream:
+        kwargs["stream"] = True
+    if provider == "groq":
+        kwargs["max_tokens"] = 700
+    if attach_tools:
+        kwargs["tools"] = [_OPENAI_LORE_TOOL]
+    return kwargs
+
+
+def _execute_openai_tool_calls(tool_calls: list[dict], user_id: int) -> list[dict]:
+    tool_messages = []
+    for tc in tool_calls:
+        tc_id = tc.get("id") or "call_lore"
+        func = tc.get("function") or {}
+        name = func.get("name") or ""
+        raw_args = func.get("arguments") or "{}"
+        query = ""
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                query = str(parsed.get("query") or "").strip()
+        except ValueError:
+            query = str(raw_args).strip()
+
+        if name == "web_search_lore":
+            result = execute_web_search_tool(query, user_id, get_api_key, get_client)
+        else:
+            result = f"未知工具：{name}"
+        tool_messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": result,
+            }
+        )
+    return tool_messages
+
+
+def _normalize_tool_call_obj(tc) -> dict:
+    func = getattr(tc, "function", None)
+    return {
+        "id": getattr(tc, "id", None) or "call_lore",
+        "type": "function",
+        "function": {
+            "name": getattr(func, "name", "") or "",
+            "arguments": getattr(func, "arguments", "") or "{}",
+        },
+    }
+
+
+def _is_tool_unsupported_error(exc: Exception) -> bool:
+    err = str(exc).lower()
+    return any(token in err for token in ("google_search", "search_retrieval", "tool", "tools", "function")) and (
+        "unsupported" in err or "not supported" in err or "invalid" in err or "400" in err
+    )
+
+
+def _encode_openai_user_content(user_prompt, image_data=None, image_mime_type="image/jpeg"):
+    if not image_data:
+        return user_prompt
+    encoded_image = base64.b64encode(image_data).decode("ascii")
+    return [
+        {"type": "text", "text": user_prompt},
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:{image_mime_type};base64,{encoded_image}"},
+        },
+    ]
 
 
 # =========================
 # 🤖 调用模型
 # =========================
-def call_model(provider, model_name, user_id, system_prompt, user_prompt, image_data=None, image_mime_type="image/jpeg"):
+def call_model(
+    provider,
+    model_name,
+    user_id,
+    system_prompt,
+    user_prompt,
+    image_data=None,
+    image_mime_type="image/jpeg",
+    enable_live_search=True,
+):
     api_key = get_api_key(user_id, provider)
     client = get_client(provider, api_key)
 
     # ===== Gemini =====
     if provider == "gemini":
-        contents = system_prompt + "\n\n" + user_prompt
-        if image_data:
-            from google.genai import types
-            contents = [
-                contents,
-                types.Part.from_bytes(data=image_data, mime_type=image_mime_type),
-            ]
-        response = client.models.generate_content(
-            model=model_name,
-            contents=contents
+        kwargs = _build_gemini_args(
+            model_name,
+            system_prompt,
+            user_prompt,
+            image_data,
+            image_mime_type,
+            enable_live_search=enable_live_search,
         )
+        try:
+            response = client.models.generate_content(**kwargs)
+        except Exception as exc:
+            if "config" in kwargs and _is_tool_unsupported_error(exc):
+                logger.warning("Gemini 模型 %s 拒绝了实时联网工具，已自动降级为无联网生成", model_name)
+                kwargs.pop("config", None)
+                response = client.models.generate_content(**kwargs)
+            else:
+                raise
         return response.text
 
     # ===== OpenAI 兼容协议 =====
-    user_content = user_prompt
-    if image_data:
-        encoded_image = base64.b64encode(image_data).decode("ascii")
-        user_content = [
-            {"type": "text", "text": user_prompt},
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{image_mime_type};base64,{encoded_image}"},
-            },
-        ]
-    response = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content}
-        ],
-        temperature=0.8
+    user_content = _encode_openai_user_content(user_prompt, image_data, image_mime_type)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    attach_tools = _should_enable_openai_lore_tool(provider, user_id, enable_live_search)
+    create_kwargs = _build_openai_kwargs(
+        provider, model_name, messages, stream=False, attach_tools=attach_tools
     )
+    try:
+        response = client.chat.completions.create(**create_kwargs)
+    except Exception as exc:
+        if attach_tools and _is_tool_unsupported_error(exc):
+            logger.warning("%s 模型 %s 不支持 tools，已降级为无工具调用", provider, model_name)
+            create_kwargs.pop("tools", None)
+            response = client.chat.completions.create(**create_kwargs)
+        else:
+            raise
 
-    return response.choices[0].message.content
+    msg = response.choices[0].message
+    tool_calls = getattr(msg, "tool_calls", None)
+    if attach_tools and tool_calls:
+        normalized_calls = [_normalize_tool_call_obj(tc) for tc in tool_calls]
+        messages.append(
+            {
+                "role": "assistant",
+                "content": getattr(msg, "content", None) or "",
+                "tool_calls": normalized_calls,
+            }
+        )
+        messages.extend(_execute_openai_tool_calls(normalized_calls, user_id))
+        followup_kwargs = _build_openai_kwargs(
+            provider, model_name, messages, stream=False, attach_tools=False
+        )
+        response = client.chat.completions.create(**followup_kwargs)
+        return response.choices[0].message.content
+
+    return msg.content
 
 
 def call_model_stream(
@@ -399,45 +739,55 @@ def call_model_stream(
     on_chunk: Callable[[str], None],
     image_data=None,
     image_mime_type="image/jpeg",
+    enable_live_search=True,
 ) -> str:
     api_key = get_api_key(user_id, provider)
     client = get_client(provider, api_key)
 
     if provider == "gemini":
-        contents = system_prompt + "\n\n" + user_prompt
-        if image_data:
-            from google.genai import types
-            contents = [
-                contents,
-                types.Part.from_bytes(data=image_data, mime_type=image_mime_type),
-            ]
         generate_content_stream = getattr(client.models, "generate_content_stream", None)
         if not callable(generate_content_stream):
             raise RuntimeError("Installed Google GenAI client does not support content streaming")
-        chunks = generate_content_stream(
-            model=model_name,
-            contents=contents,
+        kwargs = _build_gemini_args(
+            model_name,
+            system_prompt,
+            user_prompt,
+            image_data,
+            image_mime_type,
+            enable_live_search=enable_live_search,
         )
+        try:
+            chunks = generate_content_stream(**kwargs)
+        except Exception as exc:
+            if "config" in kwargs and _is_tool_unsupported_error(exc):
+                logger.warning("Gemini 模型 %s 流式调用拒绝了实时联网工具，已自动降级为普通流式生成", model_name)
+                kwargs.pop("config", None)
+                chunks = generate_content_stream(**kwargs)
+            else:
+                raise
         if not isinstance(chunks, Iterable):
             raise TypeError("Google GenAI returned a non-iterable streaming response")
         parts = []
-        for chunk in chunks:
-            text = chunk.text
-            if text:
-                parts.append(text)
-                on_chunk(text)
+        try:
+            for chunk in chunks:
+                text = chunk.text
+                if text:
+                    parts.append(text)
+                    on_chunk(text)
+        except Exception as exc:
+            if not parts and "config" in kwargs and _is_tool_unsupported_error(exc):
+                logger.warning("Gemini 模型 %s 流式迭代拒绝了实时联网工具，已自动降级", model_name)
+                kwargs.pop("config", None)
+                for chunk in generate_content_stream(**kwargs):
+                    text = chunk.text
+                    if text:
+                        parts.append(text)
+                        on_chunk(text)
+            else:
+                raise
         return "".join(parts)
 
-    user_content = user_prompt
-    if image_data:
-        encoded_image = base64.b64encode(image_data).decode("ascii")
-        user_content = [
-            {"type": "text", "text": user_prompt},
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{image_mime_type};base64,{encoded_image}"},
-            },
-        ]
+    user_content = _encode_openai_user_content(user_prompt, image_data, image_mime_type)
 
     chat_api = getattr(client, "chat", None)
     completions_api = getattr(chat_api, "completions", None)
@@ -445,26 +795,85 @@ def call_model_stream(
     if not callable(create_completion):
         raise RuntimeError(f"Provider {provider} does not support chat completion streaming")
 
-    chunks = create_completion(
-        model=model_name,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-        temperature=0.8,
-        stream=True,
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    attach_tools = _should_enable_openai_lore_tool(provider, user_id, enable_live_search)
+    stream_kwargs = _build_openai_kwargs(
+        provider, model_name, messages, stream=True, attach_tools=attach_tools
     )
+    try:
+        chunks = create_completion(**stream_kwargs)
+    except Exception as exc:
+        if attach_tools and _is_tool_unsupported_error(exc):
+            logger.warning("%s 模型 %s 流式不支持 tools，已降级为普通流式", provider, model_name)
+            attach_tools = False
+            stream_kwargs.pop("tools", None)
+            chunks = create_completion(**stream_kwargs)
+        else:
+            raise
     if not isinstance(chunks, Iterable):
         raise TypeError(f"Provider {provider} returned a non-iterable streaming response")
 
     parts = []
+    tool_calls_by_index: dict[int, dict] = {}
     for chunk in chunks:
         if not chunk.choices:
             continue
-        text = chunk.choices[0].delta.content
+        delta = chunk.choices[0].delta
+        text = getattr(delta, "content", None)
         if isinstance(text, str) and text:
             parts.append(text)
             on_chunk(text)
+        delta_tools = getattr(delta, "tool_calls", None)
+        if attach_tools and delta_tools:
+            for tc_delta in delta_tools:
+                idx = getattr(tc_delta, "index", 0) or 0
+                entry = tool_calls_by_index.setdefault(
+                    idx,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if getattr(tc_delta, "id", None):
+                    entry["id"] = tc_delta.id
+                func_delta = getattr(tc_delta, "function", None)
+                if func_delta:
+                    if getattr(func_delta, "name", None):
+                        entry["function"]["name"] += func_delta.name
+                    if getattr(func_delta, "arguments", None):
+                        entry["function"]["arguments"] += func_delta.arguments
+
+    if tool_calls_by_index:
+        ordered_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
+        for idx, tc in enumerate(ordered_calls):
+            if not tc["id"]:
+                tc["id"] = f"call_lore_{idx}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "".join(parts),
+                "tool_calls": ordered_calls,
+            }
+        )
+        messages.extend(_execute_openai_tool_calls(ordered_calls, user_id))
+        followup_kwargs = _build_openai_kwargs(
+            provider, model_name, messages, stream=True, attach_tools=False
+        )
+        followup_chunks = create_completion(**followup_kwargs)
+        followup_parts = []
+        for chunk in followup_chunks:
+            if not chunk.choices:
+                continue
+            text = getattr(chunk.choices[0].delta, "content", None)
+            if isinstance(text, str) and text:
+                followup_parts.append(text)
+                on_chunk(text)
+        return "".join(followup_parts)
+
     return "".join(parts)
 
 
@@ -481,8 +890,11 @@ def handle_error(e):
     elif "403" in err:
         msg = "「这个模型本姑娘用不了呢…换一个试试？」"
 
-    elif "429" in err:
-        msg = "「问太多啦，本姑娘脑子有点累…等会儿再来！」"
+    elif "429" in err or "resource_exhausted" in err or "quota" in err:
+        msg = (
+            "「问太多啦，当前模型公共额度暂时耗尽了…\n"
+            "你可以用 /model 切换到其他可用模型，或私聊使用 /setkey 绑定自己的 API Key 获得独立额度！」"
+        )
 
     elif "model" in err and any(
         phrase in err for phrase in ("not found", "does not exist", "unsupported", "invalid model")

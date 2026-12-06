@@ -5,7 +5,7 @@ import re
 import sqlite3 as _sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -102,6 +102,8 @@ class _PostgresCursor:
         "user_model": "user_id",
         "user_prompt": "user_id",
         "user_memory_prompt": "user_id, prompt_name",
+        "user_long_memory": "user_id, prompt_name",
+        "lore_cache": "query_key",
     }
 
     def __init__(self, cursor):
@@ -223,7 +225,7 @@ def init_db():
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS user_api_provider (
                 user_id BIGINT PRIMARY KEY,
-                provider TEXT DEFAULT 'groq',
+                provider TEXT DEFAULT 'gemini',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -261,12 +263,33 @@ def init_db():
             )
         """)
 
+        # 用户长期档案表（按 prompt 划分：保存剧情进度、防剧透边界与个人偏好）
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_long_memory (
+                user_id BIGINT,
+                prompt_name TEXT DEFAULT 'march7',
+                profile_text TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(user_id, prompt_name)
+            )
+        """)
+
         # 用户 Prompt 选择表（用于多 prompt 切换）
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS user_prompt (
                 user_id BIGINT PRIMARY KEY,
                 prompt_name TEXT DEFAULT 'march7',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # 剧情/专有名词百科缓存表（供所有模型通过前置路由共享）
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS lore_cache (
+                query_key TEXT PRIMARY KEY,
+                summary TEXT NOT NULL,
+                source TEXT DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -384,7 +407,7 @@ def get_user_api_provider(user_id):
     row = cursor.fetchone()
     conn.close()
     
-    return row['provider'] if row else 'agnes'
+    return row['provider'] if row else 'gemini'
 
 def set_user_api_provider(user_id, provider):
     """设置用户的 API 提供商"""
@@ -419,11 +442,11 @@ def reset_user_to_public_quota(user_id):
     # 清除所有 API Key
     cursor.execute("DELETE FROM user_api_keys WHERE user_id = ?", (user_id,))
     
-    # 重置为默认 API 提供商（agnes）
+    # 重置为默认 API 提供商（gemini）
     cursor.execute("""
         INSERT OR REPLACE INTO user_api_provider (user_id, provider, updated_at)
         VALUES (?, ?, ?)
-    """, (user_id, 'agnes', datetime.now()))
+    """, (user_id, 'gemini', datetime.now()))
     
     conn.commit()
     conn.close()
@@ -601,6 +624,53 @@ def clear_user_memory_prompt(user_id, prompt_name=None):
     conn.commit()
     conn.close()
 
+
+# ==================== User Long Memory 操作 ====================
+
+def get_user_long_memory(user_id, prompt_name='march7'):
+    """获取用户的长期记忆档案（剧情进度、偏好与防剧透边界）。"""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT profile_text FROM user_long_memory WHERE user_id = ? AND prompt_name = ?",
+        (user_id, prompt_name),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return row["profile_text"] if row and row["profile_text"] else ""
+
+
+def set_user_long_memory(user_id, profile_text, prompt_name='march7'):
+    """写入或更新用户的长期记忆档案。"""
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT OR REPLACE INTO user_long_memory (user_id, prompt_name, profile_text, updated_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (user_id, prompt_name, (profile_text or "")[:1000], now_iso),
+    )
+    conn.commit()
+    conn.close()
+
+
+def clear_user_long_memory(user_id, prompt_name=None):
+    """清空用户的长期记忆档案。"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    if prompt_name:
+        cursor.execute(
+            "DELETE FROM user_long_memory WHERE user_id = ? AND prompt_name = ?",
+            (user_id, prompt_name),
+        )
+    else:
+        cursor.execute("DELETE FROM user_long_memory WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
 # ==================== 辅助函数 ====================
 
 def load_all_users_from_db():
@@ -650,6 +720,7 @@ def delete_user_data(user_id):
     cursor.execute("DELETE FROM user_state WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM user_model WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM user_memory_prompt WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM user_long_memory WHERE user_id = ?", (user_id,))
     
     conn.commit()
     conn.close()
@@ -716,6 +787,109 @@ def get_user_interaction_stats(user_id: int):
     if row:
         return dict(row)
     return {"total_interactions": 0, "last_interaction": None}
+
+
+# ==================== Lore Cache 操作 ====================
+
+def _parse_db_timestamp(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def get_lore_cache(query_key: str, max_age_hours: int = 168):
+    """读取尚未过期的百科/剧情缓存条目，未命中或已过期返回 None。"""
+    normalized_key = (query_key or "").strip().lower()
+    if not normalized_key:
+        return None
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT query_key, summary, source, updated_at FROM lore_cache WHERE query_key = ?",
+        (normalized_key,),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+
+    updated_at = _parse_db_timestamp(row["updated_at"])
+    if updated_at is not None and max_age_hours > 0:
+        if datetime.now(timezone.utc) - updated_at > timedelta(hours=max_age_hours):
+            return None
+
+    return {
+        "query_key": row["query_key"],
+        "summary": row["summary"],
+        "source": row["source"] or "",
+        "updated_at": row["updated_at"],
+    }
+
+
+def set_lore_cache(query_key: str, summary: str, source: str = ""):
+    """写入或更新百科/剧情缓存条目。"""
+    normalized_key = (query_key or "").strip().lower()
+    if not normalized_key or not summary:
+        return
+
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT OR REPLACE INTO lore_cache (query_key, summary, source, updated_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (normalized_key, summary, source or "", now_iso),
+    )
+    conn.commit()
+    conn.close()
+
+
+def clear_lore_cache():
+    """清空所有百科/剧情缓存条目。"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM lore_cache")
+    conn.commit()
+    conn.close()
+
+
+def list_lore_cache_entries(limit: int = 100, max_age_hours: int = 168):
+    """返回最近未过期的词条缓存列表，用于快速路径精确匹配。"""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT query_key, summary, source, updated_at FROM lore_cache ORDER BY updated_at DESC LIMIT ?",
+        (limit,),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours) if max_age_hours > 0 else None
+    results = []
+    for row in rows:
+        updated_at = _parse_db_timestamp(row["updated_at"])
+        if cutoff is not None and updated_at is not None and updated_at < cutoff:
+            continue
+        results.append(
+            {
+                "query_key": row["query_key"],
+                "summary": row["summary"],
+                "source": row["source"] or "",
+                "updated_at": row["updated_at"],
+            }
+        )
+    return results
 
 # 启动时自动初始化数据库并执行幂等迁移（短暂不可用时仅告警，后续请求自动重试）
 try:

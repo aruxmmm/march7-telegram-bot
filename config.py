@@ -28,7 +28,7 @@ if TELEGRAM_TOKEN:
 # 模型配置（按 API 分组）
 MODEL_LIST = {
     # Groq 模型
-    "groq_fast": {"api": "groq", "model": "qwen/qwen3.6-27b"},
+    "groq_fast": {"api": "groq", "model": "openai/gpt-oss-20b"},
     "groq_smart": {"api": "groq", "model": "qwen/qwen3.8-27b"},
     "groq_gpt_oss_120b": {"api": "groq", "model": "openai/gpt-oss-120b"},
     "groq_gpt_oss_20b": {"api": "groq", "model": "openai/gpt-oss-20b"},
@@ -37,7 +37,7 @@ MODEL_LIST = {
     "groq_allam": {"api": "groq", "model": "allam-2-7b"},
     # Gemini 模型
     "gemini_fast": {"api": "gemini", "model": "gemini-2.5-flash"},
-    "gemini_smart": {"api": "gemini", "model": "gemini-3.1-flash-lite"},
+    "gemini_smart": {"api": "gemini", "model": "gemini-3-flash-preview"},
     "gemini_2_5_pro": {"api": "gemini", "model": "gemini-2.5-pro"},
     "gemini_2_5_flash_lite": {"api": "gemini", "model": "gemini-2.5-flash-lite"},
     "gemini_flash_latest": {"api": "gemini", "model": "gemini-flash-latest"},
@@ -73,7 +73,7 @@ def refresh_ollama_models():
 
     tags_url = f"{OLLAMA_BASE_URL.rsplit('/v1', 1)[0]}/api/tags"
     try:
-        with urllib.request.urlopen(tags_url, timeout=2) as response:
+        with urllib.request.urlopen(tags_url, timeout=0.5) as response:
             models = json.load(response).get("models", [])
     except (OSError, ValueError):
         models = []
@@ -101,12 +101,18 @@ OLLAMA_MODELS = refresh_ollama_models()
 if not any((GROQ_API_KEY, GEMINI_API_KEY, GROK_API_KEY, OLLAMA_MODELS, OLLAMA_MODEL)):
     raise ValueError("错误：请至少配置一个云端 API Key、正在运行的 Ollama，或 OLLAMA_MODEL。")
 
-# 默认模型列表映射（兼容旧格式）。没有云端 Key 时默认使用本地模型。
-DEFAULT_MODELS = {
-    "fast": "agnes_fast",
-    "smart": "groq_smart"
-}
-if not any((GROQ_API_KEY, GEMINI_API_KEY, GROK_API_KEY)):
+# 默认模型列表映射（兼容旧格式）。默认优先使用 Gemini；无 Gemini Key 时回退到其他云端或本地模型。
+if GEMINI_API_KEY:
+    DEFAULT_MODELS = {
+        "fast": "gemini_fast",
+        "smart": "gemini_smart",
+    }
+elif any((GROQ_API_KEY, GROK_API_KEY)):
+    DEFAULT_MODELS = {
+        "fast": "agnes_fast" if AGNES_API_KEY else ("groq_fast" if GROQ_API_KEY else "grok_fast"),
+        "smart": "groq_smart" if GROQ_API_KEY else "grok_smart",
+    }
+else:
     _default_ollama_key = next(
         key for key, value in MODEL_LIST.items() if value.get("api") == "ollama"
     )

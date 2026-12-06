@@ -6,6 +6,7 @@ from telegram import Message, MessageEntity, Update, InlineKeyboardButton, Inlin
 from telegram.error import EndPointNotFound
 from telegram.ext import ContextTypes
 from core.state import user_model, get_prompt_name
+from core.search import is_gemini_live_search_model
 from config import user_keys, MODEL_LIST, DEFAULT_MODELS
 
 logger = logging.getLogger(__name__)
@@ -21,7 +22,7 @@ except ImportError:
 def _help_entities(text):
     command_names = (
         "start", "help", "ask", "regenerate", "memory", "state", "reset",
-        "prompt", "model", "setkey", "resetquota", "stats",
+        "clearcache", "prompt", "model", "setkey", "resetquota", "stats",
     )
     command_pattern = re.compile(
         rf"/(?:{'|'.join(command_names)})(?![A-Za-z0-9_])"
@@ -92,10 +93,16 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if DB_AVAILABLE:
             api_provider = await asyncio.to_thread(get_user_api_provider, user_id)
         else:
-            api_provider = user_api_provider.get(user_id, "agnes")
+            api_provider = user_api_provider.get(user_id, "gemini")
         model = f"{api_provider}_{model}" if f"{api_provider}_{model}" in MODEL_LIST else DEFAULT_MODELS["fast"]
     real_model = MODEL_LIST[model]["model"]
-    api = MODEL_LIST[model]["api"].upper()
+    raw_api = MODEL_LIST[model]["api"]
+    api = raw_api.upper()
+    knowledge_mode = (
+        "实时联网 + 前置 Wiki 路由 + 词条缓存"
+        if is_gemini_live_search_model(raw_api, real_model)
+        else "前置 Wiki 路由 + 词条数据库缓存"
+    )
     
     # ===== 帮助内容 =====
     help_text = (
@@ -109,7 +116,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/regenerate — 重新生成本次运行中最近一条聊天回复\n"
         "/memory — 查看当前角色的聊天记忆\n"
         "/state — 查看好感度与情绪\n"
-        "/reset — 清空聊天记忆并重置状态\n\n"
+        "/reset — 清空聊天记忆并重置状态\n"
+        "/clearcache — 清空剧情百科缓存，重新联网查最新资料\n\n"
         "🎭 角色与模型\n"
         "/prompt — 查看角色并打开切换菜单\n"
         "/prompt list — 列出可用角色\n"
@@ -126,6 +134,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• 运行模型：{real_model}\n"
         f"• 当前角色：{current_prompt}\n"
         f"• API 提供商：{api}\n"
+        f"• 联网与剧情：{knowledge_mode}\n"
         f"• 能量来源：{key_status}\n\n"
 
 

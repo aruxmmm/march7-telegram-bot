@@ -7,7 +7,7 @@ from telegram.error import NetworkError, TelegramError
 from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, CallbackQueryHandler, TypeHandler, filters
 from telegram.request import HTTPXRequest
 from config import TELEGRAM_TOKEN
-from handlers.commands import start_cmd, ask_cmd, reset_cmd, memory_cmd, state_cmd, resetquota_cmd, model_cmd, model_callback, set_key, prompt_cmd
+from handlers.commands import start_cmd, ask_cmd, reset_cmd, memory_cmd, state_cmd, resetquota_cmd, clearcache_cmd, model_cmd, model_callback, set_key, prompt_cmd
 from handlers.help import help_cmd
 from handlers.chat import handle_normal_chat, regenerate_cmd
 from handlers.stats import stats_cmd
@@ -31,6 +31,7 @@ COMMANDS = [
     BotCommand("help", "查看帮助手册"),
     BotCommand("ask", "单次快捷提问"),
     BotCommand("reset", "重置记忆和状态"),
+    BotCommand("clearcache", "刷新剧情百科缓存"),
     BotCommand("memory", "查看当前记忆"),
     BotCommand("regenerate", "重新生成上一条回复"),
     BotCommand("state", "查看当前好感度与情绪"),
@@ -264,6 +265,7 @@ def main():
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("ask", ask_cmd))
     app.add_handler(CommandHandler("reset", reset_cmd))
+    app.add_handler(CommandHandler("clearcache", clearcache_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("regenerate", regenerate_cmd))
     app.add_handler(CommandHandler("state", state_cmd))
