@@ -34,8 +34,11 @@ from core.state import get_prompt_name
 logger = logging.getLogger(__name__)
 
 _STATE_MARKER = re.compile(
-    r"\s*\[\[\s*affinity\s*:\s*([+-]\d+)\s*;\s*emotion\s*:\s*([^\]\r\n;]{1,20})\s*\]\]\s*$"
+    r"\[\[\s*affinity\s*:\s*([+-]?\d+)\s*;\s*emotion\s*:\s*([^\]\r\n;]{1,20})\s*\]\]",
+    re.IGNORECASE,
 )
+_STATE_MARKER_TRAILING = re.compile(r"[\s,，。.!！?？;；:：、]*$")
+_EMPTY_REPLY_FALLBACK = "我刚才整理回复时卡住了，没能把答案发完整。你再问我一次好吗？"
 _THINK_BLOCK = re.compile(r"\\?<think\b[^>]*>.*?(?:\\?</think\s*>|$)", re.IGNORECASE | re.DOTALL)
 _THINK_TAG = re.compile(r"\\?</?think\b[^>]*>", re.IGNORECASE)
 _STICKER_MARKER = re.compile(
@@ -64,12 +67,24 @@ def finalize_reply(reply_text, user_id, state_baseline=None):
     # Some reasoning models leak their channel delimiters into the returned text.
     reply_text = _THINK_BLOCK.sub("", reply_text)
     reply_text = _THINK_TAG.sub("", reply_text)
-    match = _STATE_MARKER.search(reply_text)
-    if match:
-        affinity_delta = int(match.group(1))
+    reply_text = _strip_internal_tool_markup(reply_text)
+    markers = list(_STATE_MARKER.finditer(reply_text))
+    trailing_marker = next(
+        (
+            marker
+            for marker in reversed(markers)
+            if _STATE_MARKER_TRAILING.fullmatch(reply_text[marker.end():])
+        ),
+        None,
+    )
+    if trailing_marker:
+        affinity_delta = int(trailing_marker.group(1))
         if -10 <= affinity_delta <= 10:
-            apply_model_state_update(user_id, affinity_delta, match.group(2), state_baseline)
-            reply_text = reply_text[:match.start()].rstrip()
+            apply_model_state_update(user_id, affinity_delta, trailing_marker.group(2), state_baseline)
+        # The only content after a trailing control marker is separator punctuation.
+        reply_text = reply_text[:trailing_marker.start()]
+    # State markers are internal control data even if malformed or misplaced.
+    reply_text = _STATE_MARKER.sub("", reply_text)
     return reply_text.strip()
 
 
@@ -107,7 +122,8 @@ def _finalize_generated_reply(
         reply_text = _STICKER_MARKER.sub("", reply_text).strip()
     if sticker_index is not None and on_sticker:
         on_sticker(sticker_index)
-    return finalize_reply(reply_text, user_id, state_baseline)
+    finalized = finalize_reply(reply_text, user_id, state_baseline)
+    return finalized or _EMPTY_REPLY_FALLBACK
 
 
 # 数据库支持（可选）
@@ -430,14 +446,6 @@ def _build_reply_context(user_input, user_id, use_memory, image_data):
         "再简短询问用户具体指什么。只有用户表达本身确实有歧义、搜索也无法消除时才追问；不要把模型自身没查资料当成用户表达不清。"
     )
 
-    if provider in ("agnes", "grok", "groq"):
-        system_prompt += (
-            "\n\n【联网搜索工具】用户明确要求联网、上网搜索、查网页或核实资料时，必须先调用 web_search_lore；"
-            "如果你因不认识名词、梗或事件而准备向用户表示疑惑，也先调用它查找线索。用户没有明确要求且你没有知识缺口时，"
-            "再根据问题语义判断是否需要最新信息、外部事实或补充资料。不要依赖固定关键词或主题清单；"
-            "纯闲聊、稳定常识和上下文已足够的问题无需主动搜索。"
-        )
-
     if image_data:
         system_prompt += (
             "\n\n【图片回复】请遵循当前角色设定的性格和说话方式来观察、描述图片，"
@@ -604,9 +612,12 @@ def _add_openai_search_instructions(messages: list[dict], attach_tools: bool) ->
     if not attach_tools or not messages or messages[0].get("role") != "system":
         return
     messages[0]["content"] += (
-        "\n\n【本次调用可用的联网搜索工具】web_search_lore。用户明确要求上网/联网搜索、"
-        "或者你因不认识名词、梗、人物、作品或事件而准备向用户表示疑惑时，必须先调用该工具再回答。"
-        "把前文对话中的版本号、时间范围和主题带进查询。结果返回后，只有明确对应用户指定版本/时间的来源才能支持该部分结论；"
+        "\n\n【本次调用可用的联网搜索工具】web_search_lore。"
+        "用户明确要求上网/联网搜索、查网页或核实资料时，必须先调用该工具。"
+        "即使用户没有明确说‘搜索’，只要问题涉及当前、最近、昨天、最新、尚未确定的外部事实，"
+        "或回答前需要依赖可能过时的记忆猜测，也必须先调用该工具；不要只因用户没说‘上网搜’就跳过。"
+        "用户提到不认识的名词、梗、人物、作品或事件时，也先搜索线索再回答。纯闲聊、稳定常识和上下文已足够的问题无需搜索。"
+        "把前文对话中的版本号、日期、时间范围和主题带进查询。结果返回后，只有明确对应用户指定版本/时间的来源才能支持结论；"
         "旧版本结果不能回答新版本的问题。资料没有明确说目的地、角色或剧情时，不要根据标题、传闻或模型记忆推测补全，"
         "应说明目前查不到可靠确认。工具没有返回资料时，不要声称已经搜到或核实。"
     )
@@ -707,9 +718,76 @@ def _normalize_tool_call_obj(tc) -> dict:
 
 
 _TEXT_WEB_SEARCH_CALL_RE = re.compile(
-    r"<tool_call>\s*<function=web_search_lore>\s*<parameter=query>\s*(.*?)\s*</parameter>\s*</function>\s*</tool_call>",
+    r"<tool_call\b[^>]*>\s*<function\s*=\s*web_search_lore\b[^>]*>\s*"
+    r"<parameter\s*=\s*query\b[^>]*>\s*(.*?)\s*</parameter\s*>\s*"
+    r"</function\s*>\s*</tool_call\s*>",
     re.IGNORECASE | re.DOTALL,
 )
+_ANY_TOOL_CALL_BLOCK_RE = re.compile(
+    r"<tool_call\b[^>]*>.*?(?:</tool_call\s*>|$)", re.IGNORECASE | re.DOTALL
+)
+_TOOL_MARKUP_TAG_RE = re.compile(
+    r"</?(?:tool_call|function|parameter)\b[^>]*>", re.IGNORECASE
+)
+_TOOL_CALL_OPEN_RE = re.compile(r"<tool_call\b[^>]*>", re.IGNORECASE)
+_TOOL_CALL_CLOSE_RE = re.compile(r"</tool_call\s*>", re.IGNORECASE)
+
+
+def _strip_internal_tool_markup(content: str) -> str:
+    """Never expose internal textual tool-call syntax as user-facing prose."""
+    cleaned = _ANY_TOOL_CALL_BLOCK_RE.sub("", content or "")
+    cleaned = _TOOL_MARKUP_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+class _ToolMarkupStreamFilter:
+    """Hold possible tool-call markup between stream chunks and suppress its body."""
+
+    _OPEN_PREFIX = "<tool_call"
+
+    def __init__(self):
+        self.pending = ""
+        self.in_tool_call = False
+
+    def feed(self, chunk: str) -> str:
+        self.pending += chunk
+        visible = []
+        while self.pending:
+            if self.in_tool_call:
+                close = _TOOL_CALL_CLOSE_RE.search(self.pending)
+                if close is None:
+                    break
+                self.pending = self.pending[close.end():]
+                self.in_tool_call = False
+                continue
+
+            opening = _TOOL_CALL_OPEN_RE.search(self.pending)
+            if opening is not None:
+                visible.append(self.pending[:opening.start()])
+                self.pending = self.pending[opening.end():]
+                self.in_tool_call = True
+                continue
+
+            lower = self.pending.lower()
+            held = 0
+            for size in range(1, min(len(lower), len(self._OPEN_PREFIX) - 1) + 1):
+                if lower.endswith(self._OPEN_PREFIX[:size]):
+                    held = size
+            if held:
+                visible.append(self.pending[:-held])
+                self.pending = self.pending[-held:]
+            else:
+                visible.append(self.pending)
+                self.pending = ""
+            break
+        return "".join(visible)
+
+    def finish(self) -> str:
+        if self.in_tool_call or self.pending.lower().startswith(self._OPEN_PREFIX):
+            self.pending = ""
+            return ""
+        remaining, self.pending = self.pending, ""
+        return remaining
 
 
 def _parse_text_web_search_calls(content: str) -> tuple[str, list[dict]]:
@@ -729,7 +807,7 @@ def _parse_text_web_search_calls(content: str) -> tuple[str, list[dict]]:
                 },
             }
         )
-    cleaned = _TEXT_WEB_SEARCH_CALL_RE.sub("", content or "").strip()
+    cleaned = _strip_internal_tool_markup(_TEXT_WEB_SEARCH_CALL_RE.sub("", content or ""))
     return cleaned, calls
 
 
@@ -816,28 +894,43 @@ def call_model(
             raise
 
     msg = response.choices[0].message
-    tool_calls = getattr(msg, "tool_calls", None)
+    native_tool_calls = getattr(msg, "tool_calls", None)
     message_content = getattr(msg, "content", None) or ""
-    if attach_tools and not tool_calls:
-        message_content, textual_calls = _parse_text_web_search_calls(message_content)
+    message_content, textual_calls = _parse_text_web_search_calls(message_content)
+    if attach_tools and native_tool_calls:
+        tool_calls = list(native_tool_calls) + textual_calls
+    else:
+        tool_calls = textual_calls
         if textual_calls:
-            logger.warning("%s returned textual search markup instead of native tool_calls; executing it safely", provider)
-            tool_calls = textual_calls
-    if attach_tools and tool_calls:
-        normalized_calls = [_normalize_tool_call_obj(tc) for tc in tool_calls]
-        messages.append(
-            {
-                "role": "assistant",
-                "content": message_content,
-                "tool_calls": normalized_calls,
-            }
-        )
-        messages.extend(_execute_openai_tool_calls(normalized_calls, user_id, _latest_user_text(messages)))
-        followup_kwargs = _build_openai_kwargs(
-            provider, model_name, messages, stream=False, attach_tools=False
-        )
-        response = client.chat.completions.create(**followup_kwargs)
-        return response.choices[0].message.content
+            logger.warning(
+                "%s returned textual search markup; executing it safely (tool schema attached=%s)",
+                provider,
+                attach_tools,
+            )
+    if tool_calls:
+        for _ in range(3):
+            normalized_calls = [_normalize_tool_call_obj(tc) for tc in tool_calls]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": message_content,
+                    "tool_calls": normalized_calls,
+                }
+            )
+            messages.extend(
+                _execute_openai_tool_calls(normalized_calls, user_id, _latest_user_text(messages))
+            )
+            followup_kwargs = _build_openai_kwargs(
+                provider, model_name, messages, stream=False, attach_tools=False
+            )
+            response = client.chat.completions.create(**followup_kwargs)
+            followup_message = response.choices[0].message
+            message_content = getattr(followup_message, "content", None) or ""
+            message_content, tool_calls = _parse_text_web_search_calls(message_content)
+            if not tool_calls:
+                return message_content or _EMPTY_REPLY_FALLBACK
+            logger.warning("%s requested another textual search after tool results; continuing", provider)
+        return _EMPTY_REPLY_FALLBACK
 
     return message_content
 
@@ -930,6 +1023,7 @@ def call_model_stream(
         raise TypeError(f"Provider {provider} returned a non-iterable streaming response")
 
     parts = []
+    markup_filter = _ToolMarkupStreamFilter() if not attach_tools else None
     tool_calls_by_index: dict[int, dict] = {}
     for chunk in chunks:
         if not chunk.choices:
@@ -938,8 +1032,10 @@ def call_model_stream(
         text = getattr(delta, "content", None)
         if isinstance(text, str) and text:
             parts.append(text)
-            if not attach_tools:
-                on_chunk(text)
+            if markup_filter is not None:
+                safe_text = markup_filter.feed(text)
+                if safe_text:
+                    on_chunk(safe_text)
         delta_tools = getattr(delta, "tool_calls", None)
         if attach_tools and delta_tools:
             for tc_delta in delta_tools:
@@ -962,38 +1058,64 @@ def call_model_stream(
                         entry["function"]["arguments"] += func_delta.arguments
 
     ordered_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
-    first_turn_content = "".join(parts)
-    if attach_tools and not ordered_calls:
-        first_turn_content, textual_calls = _parse_text_web_search_calls(first_turn_content)
-        if textual_calls:
-            logger.warning("%s streamed textual search markup instead of native tool_calls; executing it safely", provider)
-            ordered_calls = textual_calls
+    first_turn_content, textual_calls = _parse_text_web_search_calls("".join(parts))
+    if textual_calls:
+        logger.warning(
+            "%s streamed textual search markup; executing it safely (tool schema attached=%s)",
+            provider,
+            attach_tools,
+        )
+        ordered_calls.extend(textual_calls)
+    if markup_filter is not None:
+        safe_tail = markup_filter.finish()
+        if safe_tail:
+            on_chunk(safe_tail)
 
     if ordered_calls:
-        for idx, tc in enumerate(ordered_calls):
-            if not tc["id"]:
-                tc["id"] = f"call_lore_{idx}"
-        messages.append(
-            {
-                "role": "assistant",
-                "content": first_turn_content,
-                "tool_calls": ordered_calls,
-            }
-        )
-        messages.extend(_execute_openai_tool_calls(ordered_calls, user_id, _latest_user_text(messages)))
-        followup_kwargs = _build_openai_kwargs(
-            provider, model_name, messages, stream=True, attach_tools=False
-        )
-        followup_chunks = create_completion(**followup_kwargs)
-        followup_parts = []
-        for chunk in followup_chunks:
-            if not chunk.choices:
-                continue
-            text = getattr(chunk.choices[0].delta, "content", None)
-            if isinstance(text, str) and text:
-                followup_parts.append(text)
-                on_chunk(text)
-        return "".join(followup_parts)
+        for round_index in range(3):
+            for idx, tc in enumerate(ordered_calls):
+                if not tc["id"]:
+                    tc["id"] = f"call_lore_{round_index}_{idx}"
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": first_turn_content,
+                    "tool_calls": ordered_calls,
+                }
+            )
+            messages.extend(
+                _execute_openai_tool_calls(ordered_calls, user_id, _latest_user_text(messages))
+            )
+            followup_kwargs = _build_openai_kwargs(
+                provider, model_name, messages, stream=True, attach_tools=False
+            )
+            followup_chunks = create_completion(**followup_kwargs)
+            followup_parts = []
+            followup_filter = _ToolMarkupStreamFilter()
+            for chunk in followup_chunks:
+                if not chunk.choices:
+                    continue
+                text = getattr(chunk.choices[0].delta, "content", None)
+                if isinstance(text, str) and text:
+                    followup_parts.append(text)
+                    safe_text = followup_filter.feed(text)
+                    if safe_text:
+                        on_chunk(safe_text)
+            safe_tail = followup_filter.finish()
+            if safe_tail:
+                on_chunk(safe_tail)
+
+            first_turn_content, ordered_calls = _parse_text_web_search_calls(
+                "".join(followup_parts)
+            )
+            if not ordered_calls:
+                return first_turn_content or _EMPTY_REPLY_FALLBACK
+            logger.warning(
+                "%s requested another textual search in follow-up round %s; continuing",
+                provider,
+                round_index + 1,
+            )
+        return _EMPTY_REPLY_FALLBACK
 
     if first_turn_content and attach_tools:
         on_chunk(first_turn_content)

@@ -3,12 +3,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 import unittest
 
+from telegram import InputFile
+
 from handlers.official_feed import (
+    FeedPost,
     parse_preview_posts,
     bind_notification_channel,
     protect_immutable_tokens,
     restore_immutable_tokens,
     _split_text,
+    _publish_post,
 )
 
 
@@ -37,11 +41,11 @@ class OfficialFeedParserTests(unittest.TestCase):
         self.assertEqual(posts[0].media_urls, ["https://cdn.example/image.jpg"])
 
     def test_immutable_tokens_restore_exact_codes_numbers_and_urls(self):
-        original = "兑换内容 STAR-GIFT_2026/12 星琼×100，截止 2026年12月14日 https://example.com/code"
-        code = "STAR-GIFT_2026/12"
+        original = "兑换内容 STAR-GIFT_Q7/12 星琼×100，测试截止 9999年99月99日 https://example.com/code"
+        code = "STAR-GIFT_Q7/12"
         protected, mapping = protect_immutable_tokens(original, [code])
         self.assertNotIn(code, protected)
-        self.assertNotIn("2026", protected)
+        self.assertNotIn("9999", protected)
         self.assertNotIn("https://example.com/code", protected)
         self.assertEqual(restore_immutable_tokens(protected, mapping), original)
         self.assertIsNone(restore_immutable_tokens("漏掉锁定字段", mapping))
@@ -69,6 +73,39 @@ class OfficialFeedParserTests(unittest.TestCase):
         with patch("handlers.official_feed.set_bot_setting") as save_setting:
             asyncio.run(bind_notification_channel(update, context))
         save_setting.assert_called_once_with("official_feed_target_chat_id", "-1001234567890")
+
+
+class OfficialFeedPublisherTests(unittest.TestCase):
+    def test_multiple_photos_are_sent_as_one_attached_album(self):
+        photos = [
+            InputFile(f"image-{index}".encode(), filename=f"image-{index}.jpg", attach=True)
+            for index in range(3)
+        ]
+        download = AsyncMock(side_effect=photos)
+        bot = SimpleNamespace(
+            send_media_group=AsyncMock(return_value=[]),
+            send_photo=AsyncMock(),
+            send_message=AsyncMock(),
+        )
+        post = FeedPost(
+            post_id=123,
+            text="官方活动帖子",
+            media_urls=["https://cdn.example/1.jpg", "https://cdn.example/2.jpg", "https://cdn.example/3.jpg"],
+        )
+
+        with (
+            patch("handlers.official_feed._rewrite_with_model", return_value="三月七改写正文"),
+            patch("handlers.official_feed._download_photo", download),
+        ):
+            asyncio.run(_publish_post(SimpleNamespace(bot=bot), -1001234567890, post))
+
+        bot.send_media_group.assert_awaited_once()
+        bot.send_photo.assert_not_awaited()
+        media = bot.send_media_group.await_args.kwargs["media"]
+        self.assertEqual(len(media), 3)
+        self.assertTrue(all(item.media.attach_name for item in media))
+        self.assertIn("三月七改写正文", media[0].caption)
+        self.assertIn("https://t.me/HSRCN/123", media[0].caption)
 
 
 if __name__ == "__main__":

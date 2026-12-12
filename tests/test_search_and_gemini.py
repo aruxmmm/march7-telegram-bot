@@ -98,9 +98,9 @@ class SearchRouterAndWikiTests(unittest.TestCase):
         response.json.return_value = {
             "results": [
                 {
-                    "title": "5.0 官方预告",
+                    "title": "测试项目 Release-R 官方预告",
                     "url": "https://example.com/official",
-                    "content": "星穹列车下一站是无名域。",
+                    "content": "测试列车下一站是虚构星区 Atlas。",
                 }
             ]
         }
@@ -111,7 +111,7 @@ class SearchRouterAndWikiTests(unittest.TestCase):
         with patch.object(search.httpx, "Client", return_value=client) as mock_client:
             result = search._fallback_gemini_web_search(
                 "通用",
-                "星穹铁道5.0下一站",
+                "测试项目 Release-R 下一站",
                 1,
                 lambda uid, provider: "tvly-test-search-key" if provider == "tavily" else None,
                 MagicMock(),
@@ -119,7 +119,7 @@ class SearchRouterAndWikiTests(unittest.TestCase):
 
         self.assertIsNotNone(result)
         summary, source = result
-        self.assertIn("无名域", summary)
+        self.assertIn("虚构星区 Atlas", summary)
         self.assertIn("https://example.com/official", summary)
         self.assertEqual(source, "Tavily 实时网页搜索")
         mock_client.assert_called_once()
@@ -130,7 +130,7 @@ class SearchRouterAndWikiTests(unittest.TestCase):
         response = MagicMock()
         response.json.return_value = {
             "results": [{
-                "title": "4.8版本前瞻",
+                "title": "测试项目 Release-Q 前瞻",
                 "url": "https://example.com/4-8",
                 "content": "下一站将前往某地。",
             }]
@@ -140,7 +140,7 @@ class SearchRouterAndWikiTests(unittest.TestCase):
         client.post.return_value = response
         with patch.object(search.httpx, "Client", return_value=client):
             result = search._search_tavily_web(
-                "星穹铁道 5.0 下一站",
+                "测试项目 Release-R 下一站",
                 1,
                 lambda uid, provider: "tvly-test-search-key",
             )
@@ -155,7 +155,7 @@ class SearchRouterAndWikiTests(unittest.TestCase):
             return_value={"source": "Tavily", "summary": "version-specific search evidence"},
         ) as lookup:
             result = search.execute_web_search_tool(
-                "星穹铁道 5.0 下一站", 1, MagicMock(), MagicMock()
+                "测试项目 Release-R 下一站", 1, MagicMock(), MagicMock()
             )
         self.assertIn("version-specific search evidence", result)
         self.assertTrue(lookup.call_args.kwargs["force_refresh"])
@@ -168,8 +168,8 @@ class SearchRouterAndWikiTests(unittest.TestCase):
             "function": {"name": "web_search_lore", "arguments": '{"query":"星穹铁道 下一站"}'},
         }
         with patch.object(llm, "execute_web_search_tool", return_value="evidence") as search_tool:
-            llm._execute_openai_tool_calls([tool_call], 1, "我是说5.0会去哪个星球")
-        self.assertIn("5.0", search_tool.call_args.args[0])
+            llm._execute_openai_tool_calls([tool_call], 1, "我是说 Release-R 会去哪个星区")
+        self.assertIn("Release-R", search_tool.call_args.args[0])
     def test_explicit_search_request_overrides_router_no_search_and_refreshes(self):
         import core.search as search
 
@@ -811,20 +811,21 @@ class GeminiLiveSearchAndMenuTests(unittest.TestCase):
             first_system_prompt = agnes_client.chat.completions.create.call_args_list[0].kwargs["messages"][0]["content"]
             self.assertIn("web_search_lore", first_system_prompt)
             self.assertIn("用户明确要求上网/联网搜索", first_system_prompt)
+            self.assertIn("可能过时的记忆猜测", first_system_prompt)
 
     def test_textual_tool_markup_is_executed_and_not_returned(self):
         import core.llm as llm
 
         markup = (
             "<tool_call><function=web_search_lore><parameter=query>"
-            "崩坏星穹铁道 当前版本 下一站新角色 官方"
+            "测试项目当前版本 下一站地点 官方"
             "</parameter></function></tool_call>"
         )
         first_resp = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=markup, tool_calls=None))]
         )
         second_resp = SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="查到啦，下一站是无名域。", tool_calls=None))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content="查到了，目的地是虚构星区 Atlas。", tool_calls=None))]
         )
         client = MagicMock()
         client.chat.completions.create.side_effect = [first_resp, second_resp]
@@ -832,17 +833,48 @@ class GeminiLiveSearchAndMenuTests(unittest.TestCase):
         with (
             patch.object(llm, "get_api_key", side_effect=lambda uid, provider: "tvly-test-key" if provider == "tavily" else None),
             patch.object(llm, "get_client", return_value=client),
-            patch.object(llm, "execute_web_search_tool", return_value="官方资料：下一站是无名域。") as mock_search,
+            patch.object(llm, "execute_web_search_tool", return_value="官方资料：目的地是虚构星区 Atlas。") as mock_search,
         ):
             reply = llm.call_model("agnes", "agnes-2.5-flash", 1, "sys", "下一站是谁？上网搜搜")
 
-        self.assertEqual(reply, "查到啦，下一站是无名域。")
+        self.assertEqual(reply, "查到了，目的地是虚构星区 Atlas。")
         mock_search.assert_called_once()
         self.assertEqual(
             mock_search.call_args.args[:2],
-            ("崩坏星穹铁道 当前版本 下一站新角色 官方", 1),
+            ("测试项目当前版本 下一站地点 官方", 1),
         )
         self.assertEqual(client.chat.completions.create.call_count, 2)
+        self.assertNotIn("<tool_call>", reply)
+
+    def test_textual_tool_markup_is_executed_when_tool_schema_is_not_attached(self):
+        import core.llm as llm
+
+        markup = (
+            "<tool_call>\n<function=web_search_lore>\n<parameter=query>\n"
+            "示例游戏 Release-Q 之后的下一处地点 Release-R 官方"
+            "\n</parameter>\n</function>\n</tool_call>"
+        )
+        client = MagicMock()
+        client.chat.completions.create.side_effect = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=markup, tool_calls=None))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="查到了，地点是虚构星区 Atlas。", tool_calls=None))]
+            ),
+        ]
+
+        with (
+            patch.object(llm, "get_api_key", return_value=None),
+            patch.object(llm, "get_client", return_value=client),
+            patch.object(llm, "execute_web_search_tool", return_value="搜索结果：虚构星区 Atlas") as mock_search,
+        ):
+            reply = llm.call_model("agnes", "agnes-2.5-flash", 1, "sys", "你看了前瞻了吗？")
+
+        self.assertEqual(reply, "查到了，地点是虚构星区 Atlas。")
+        self.assertFalse(client.chat.completions.create.call_args_list[0].kwargs.get("tools"))
+        mock_search.assert_called_once()
+        self.assertEqual(mock_search.call_args.args[0], "示例游戏 Release-Q 之后的下一处地点 Release-R 官方")
         self.assertNotIn("<tool_call>", reply)
 
     def test_streamed_textual_tool_markup_is_not_shown_to_user(self):
@@ -850,7 +882,7 @@ class GeminiLiveSearchAndMenuTests(unittest.TestCase):
 
         markup = (
             "<tool_call><function=web_search_lore><parameter=query>"
-            "崩坏星穹铁道 当前日期 最新版本 官方"
+            "测试项目当前日期 最新发布 官方"
             "</parameter></function></tool_call>"
         )
         first_stream = [
@@ -875,6 +907,135 @@ class GeminiLiveSearchAndMenuTests(unittest.TestCase):
         self.assertEqual(reply, "现在线索找到了。")
         self.assertEqual("".join(chunks), reply)
         self.assertNotIn("<tool_call>", "".join(chunks))
+
+    def test_streamed_textual_tool_markup_is_hidden_when_tool_schema_is_not_attached(self):
+        import core.llm as llm
+
+        first_stream = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="我先查一下：<tool_", tool_calls=None))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="call>\n<function=web_search_lore>\n<parameter=query>示例游戏 Release-Q 之后地点 Release-R\n</parameter></function></tool_call>", tool_calls=None))]),
+        ]
+        second_stream = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="有线索啦。", tool_calls=None))])
+        ]
+        client = MagicMock()
+        client.chat.completions.create.side_effect = [first_stream, second_stream]
+        chunks = []
+
+        with (
+            patch.object(llm, "get_api_key", return_value=None),
+            patch.object(llm, "get_client", return_value=client),
+            patch.object(llm, "execute_web_search_tool", return_value="搜索结果") as mock_search,
+        ):
+            reply = llm.call_model_stream(
+                "agnes", "agnes-2.5-flash", 1, "sys", "去搜一下", chunks.append
+            )
+
+        self.assertEqual(reply, "有线索啦。")
+        visible = "".join(chunks)
+        self.assertNotIn("<tool_", visible)
+        self.assertNotIn("<function", visible)
+        mock_search.assert_called_once()
+
+    def test_streamed_followup_search_call_continues_until_user_facing_text(self):
+        import core.llm as llm
+
+        def stream(text):
+            return [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text, tool_calls=None))])]
+
+        first_markup = (
+            "<tool_call><function=web_search_lore><parameter=query>"
+            "示例游戏 Release-Q 之后的地点"
+            "</parameter></function></tool_call>"
+        )
+        second_markup = (
+            "<tool_call><function=web_search_lore><parameter=query>"
+            "示例游戏 Release-Q 后续地点官方"
+            "</parameter></function></tool_call>"
+        )
+        client = MagicMock()
+        client.chat.completions.create.side_effect = [
+            stream(first_markup),
+            stream(second_markup),
+            stream("我查到啦，后续地点是虚构星区 Atlas。"),
+        ]
+        visible_chunks = []
+
+        with (
+            patch.object(llm, "get_api_key", side_effect=lambda uid, provider: "tvly-test-key" if provider == "tavily" else None),
+            patch.object(llm, "get_client", return_value=client),
+            patch.object(llm, "execute_web_search_tool", return_value="官方结果") as mock_search,
+        ):
+            reply = llm.call_model_stream(
+                "agnes", "agnes-2.5-flash", 1, "sys", "搜一下", visible_chunks.append
+            )
+
+        self.assertEqual(reply, "我查到啦，后续地点是虚构星区 Atlas。")
+        self.assertNotIn("<tool_call>", "".join(visible_chunks))
+        self.assertEqual(mock_search.call_count, 2)
+
+    def test_streamed_followup_search_loops_when_tool_schema_is_not_attached(self):
+        import core.llm as llm
+
+        def stream(text):
+            return [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text, tool_calls=None))])]
+
+        markup_one = (
+            "<tool_call><function=web_search_lore><parameter=query>"
+            "示例游戏 Release-Q 后续"
+            "</parameter></function></tool_call>"
+        )
+        markup_two = (
+            "<tool_call><function=web_search_lore><parameter=query>"
+            "示例游戏 Release-Q 目的地官方"
+            "</parameter></function></tool_call>"
+        )
+        client = MagicMock()
+        client.chat.completions.create.side_effect = [
+            stream(markup_one),
+            stream(markup_two),
+            stream("我查到啦，官方目前没有确认后续地点。"),
+        ]
+        visible_chunks = []
+
+        with (
+            patch.object(llm, "get_api_key", return_value=None),
+            patch.object(llm, "get_client", return_value=client),
+            patch.object(llm, "execute_web_search_tool", return_value="暂未找到官方确认") as mock_search,
+        ):
+            reply = llm.call_model_stream(
+                "agnes", "agnes-2.5-flash", 1, "sys", "示例项目之后去哪儿？", visible_chunks.append
+            )
+
+        self.assertEqual(reply, "我查到啦，官方目前没有确认后续地点。")
+        self.assertEqual(mock_search.call_count, 2)
+        self.assertNotIn("<tool_call", "".join(visible_chunks))
+        self.assertNotIn("<function", "".join(visible_chunks))
+
+    def test_finalizer_returns_nonempty_fallback_for_internal_only_output(self):
+        import core.llm as llm
+
+        internal_only = (
+            "<think>内部推理</think>"
+            "[[affinity:1; emotion:开心]], </think>"
+        )
+        with patch.object(llm, "apply_model_state_update"):
+            reply = llm._finalize_generated_reply(
+                internal_only, 123, None, None, "普通问题"
+            )
+
+        self.assertEqual(reply, llm._EMPTY_REPLY_FALLBACK)
+
+    def test_finalize_reply_removes_state_marker_before_stray_think_close(self):
+        import core.llm as llm
+
+        with patch.object(llm, "apply_model_state_update") as update_state:
+            reply = llm.finalize_reply(
+                "答案在这里。[[affinity:1; emotion:开心]], </think>", 123
+            )
+
+        self.assertEqual(reply, "答案在这里。")
+        update_state.assert_called_once_with(123, 1, "开心", None)
 
         # 流式 tool_calls 追搜测试
         stream_turn_1 = [
