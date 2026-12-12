@@ -109,3 +109,6 @@ dmypy.json
 
 # Database
 *.db
+
+# macOS Finder metadata
+.DS_Store
