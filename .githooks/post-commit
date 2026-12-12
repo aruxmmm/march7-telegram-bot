@@ -1,0 +1,15 @@
+#!/bin/sh
+
+# Only announce commits made directly on main.
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+[ "$branch" = "main" ] || exit 0
+
+repo_root=$(git rev-parse --show-toplevel) || exit 0
+python="$repo_root/.venv/bin/python"
+[ -x "$python" ] || python=python3
+
+"$python" "$repo_root/scripts/send_commit_summary.py" HEAD || {
+    printf '%s\n' "Commit summary was not sent; the commit itself is unaffected." >&2
+}
+
+exit 0

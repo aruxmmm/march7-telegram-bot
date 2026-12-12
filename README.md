@@ -101,7 +101,16 @@ ollama list
 python main.py
 ```
 
-### 5. Docker 部署（推荐）
+### 5. 本地 main 提交通知
+在本地仓库启用 Git 钩子后，每次直接提交到 `main`，都会把提交说明和文件变更统计发到已绑定的 Telegram 通知频道。通知只使用 Git 提交信息，不会把源码发送给模型。
+
+```bash
+git config core.hooksPath .githooks
+```
+
+钩子使用仓库的 `.venv`、`.env` 和数据库中保存的通知频道 ID。推送到 GitHub 不会额外触发通知。
+
+### 6. Docker 部署（推荐）
 如果你想使用 Docker 部署，请确保已安装 Docker 和 Docker Compose。
 
 #### 使用 Docker Compose（推荐）

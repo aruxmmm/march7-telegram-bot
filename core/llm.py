@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 _STATE_MARKER = re.compile(
     r"\s*\[\[\s*affinity\s*:\s*([+-]\d+)\s*;\s*emotion\s*:\s*([^\]\r\n;]{1,20})\s*\]\]\s*$"
 )
+_THINK_BLOCK = re.compile(r"\\?<think\b[^>]*>.*?(?:\\?</think\s*>|$)", re.IGNORECASE | re.DOTALL)
+_THINK_TAG = re.compile(r"\\?</?think\b[^>]*>", re.IGNORECASE)
 _STICKER_MARKER = re.compile(
     r"\[\[\s*sticker\s*:\s*(\d+)\s*\]\]",
     re.IGNORECASE,
@@ -59,16 +61,16 @@ def finalize_reply(reply_text, user_id, state_baseline=None):
     if not isinstance(reply_text, str):
         return reply_text
 
+    # Some reasoning models leak their channel delimiters into the returned text.
+    reply_text = _THINK_BLOCK.sub("", reply_text)
+    reply_text = _THINK_TAG.sub("", reply_text)
     match = _STATE_MARKER.search(reply_text)
-    if not match:
-        return reply_text
-
-    affinity_delta = int(match.group(1))
-    if not -10 <= affinity_delta <= 10:
-        return reply_text
-
-    apply_model_state_update(user_id, affinity_delta, match.group(2), state_baseline)
-    return reply_text[:match.start()].rstrip()
+    if match:
+        affinity_delta = int(match.group(1))
+        if -10 <= affinity_delta <= 10:
+            apply_model_state_update(user_id, affinity_delta, match.group(2), state_baseline)
+            reply_text = reply_text[:match.start()].rstrip()
+    return reply_text.strip()
 
 
 def _finalize_generated_reply(

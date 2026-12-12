@@ -104,6 +104,7 @@ class _PostgresCursor:
         "user_memory_prompt": "user_id, prompt_name",
         "user_long_memory": "user_id, prompt_name",
         "lore_cache": "query_key",
+        "bot_settings": "setting_key",
     }
 
     def __init__(self, cursor):
@@ -299,6 +300,13 @@ def init_db():
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         # 将旧版本未初始化的好感度迁移到新的默认值；已累积的数值保持不变。
         cursor.execute("UPDATE user_state SET affinity = 80 WHERE affinity = 0")
         conn.commit()
@@ -319,6 +327,34 @@ def ensure_db_initialized():
     with _db_init_lock:
         if not _db_initialized:
             init_db()
+
+
+def get_bot_setting(setting_key: str, default=None):
+    ensure_db_initialized()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.cursor().execute(
+            "SELECT setting_value FROM bot_settings WHERE setting_key = ?",
+            (setting_key,),
+        ).fetchone()
+        return row["setting_value"] if row else default
+    finally:
+        conn.close()
+
+
+def set_bot_setting(setting_key: str, setting_value: str) -> None:
+    ensure_db_initialized()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.cursor().execute(
+            "INSERT OR REPLACE INTO bot_settings (setting_key, setting_value, updated_at) "
+            "VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (setting_key, str(setting_value)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def ping_db() -> bool:

@@ -11,6 +11,7 @@ from handlers.commands import start_cmd, ask_cmd, reset_cmd, memory_cmd, state_c
 from handlers.help import help_cmd
 from handlers.chat import handle_normal_chat, regenerate_cmd
 from handlers.stats import stats_cmd
+from handlers.official_feed import bind_notification_channel, feed_status_cmd, official_feed_poller
 
 # 启动时初始化数据库和加载数据
 try:
@@ -40,6 +41,7 @@ COMMANDS = [
     BotCommand("prompt", "切换/查看/预览角色 prompt"),
     BotCommand("setkey", "配置 API Token"),
     BotCommand("stats", "查看统计数据"),
+    BotCommand("feedstatus", "查看自动转述状态"),
 ]
 
 async def post_init(application):
@@ -58,14 +60,40 @@ async def post_init(application):
     except TelegramError:
         logger.exception("Could not sync Telegram commands during startup; the bot will still start")
         application.create_task(_retry_bot_command_sync(application), name="retry-bot-command-sync")
+    application.bot_data["official_feed_task"] = asyncio.create_task(
+        official_feed_poller(application), name="official-feed-poller"
+    )
+
+
+async def post_shutdown(application):
+    task = application.bot_data.pop("official_feed_task", None)
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
 
 async def log_incoming_update(update, _context):
     message = update.effective_message
     text = message.text if message else None
     command = text.split(maxsplit=1)[0].split("@", 1)[0] if text and text.startswith("/") else None
-    update_kind = "command" if command else "message" if message else "callback" if update.callback_query else "other"
-    logger.info("Received Telegram update id=%s kind=%s command=%s", update.update_id, update_kind, command)
+    if update.channel_post:
+        update_kind = "channel_post"
+    elif update.edited_channel_post:
+        update_kind = "edited_channel_post"
+    else:
+        update_kind = "command" if command else "message" if message else "callback" if update.callback_query else "other"
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    logger.info(
+        "Received Telegram update id=%s kind=%s command=%s chat_id=%s",
+        update.update_id,
+        update_kind,
+        command,
+        chat_id,
+    )
 
 
 async def log_update_error(update, context):
@@ -256,10 +284,12 @@ def main():
         .request(request)
         .get_updates_request(get_updates_request)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
     # 指令 Handler (必须在 MessageHandler 之前)
+    app.add_handler(TypeHandler(Update, bind_notification_channel), group=-2)
     app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -275,6 +305,7 @@ def main():
     app.add_handler(CallbackQueryHandler(model_callback, pattern=r"^(?:model_select:|model_api:|model_cancel|model_back|prompt_cancel|prompt_show|prompt_select:)") )
     app.add_handler(CommandHandler("setkey", set_key))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("feedstatus", feed_status_cmd))
 
     # 普通聊天 Handler
     chat_filters = (filters.TEXT & (~filters.COMMAND)) | filters.PHOTO | filters.Document.IMAGE | filters.Sticker.ALL

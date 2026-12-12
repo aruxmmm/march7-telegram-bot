@@ -17,6 +17,10 @@ latest_chat_by_conversation = {}
 _CONTROL_MARKER_PREVIEW = re.compile(
     r"\[\[\s*(?:affinity|sticker)\b.*$", re.DOTALL | re.IGNORECASE
 )
+_THINK_PREVIEW = re.compile(
+    r"\\?<think\b[^>]*>.*?(?:\\?</think\s*>|$)|\\?</think\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
 _MARCH7_STICKER_SET = "HSR_Stickers_March_7th_by_fStikBot"
 _sticker_file_ids: list[str] | None = None
 _sticker_set_lock = asyncio.Lock()
@@ -281,7 +285,9 @@ async def stream_reply_text(
             await show_typing_status()
             last_action = now
         elif visible_parts and not generation_task.done() and now - last_draft_update >= 0.5:
-            preview = _CONTROL_MARKER_PREVIEW.sub("", "".join(visible_parts))[:4096]
+            preview = "".join(visible_parts)
+            preview = _THINK_PREVIEW.sub("", preview)
+            preview = _CONTROL_MARKER_PREVIEW.sub("", preview)[:4096]
             await update_draft(preview)
             last_draft_update = now
 

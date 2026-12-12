@@ -58,6 +58,13 @@ class DatabaseSQLiteTests(unittest.TestCase):
         self.db.append_user_memory_prompt(uid, "你好三月七", "march7")
         self.assertIn("你好三月七", self.db.get_user_memory_prompt(uid, "march7"))
 
+    def test_bot_settings_persist_channel_and_source_cursor(self):
+        self.db.set_bot_setting("official_feed_target_chat_id", "-1001234567890")
+        self.db.set_bot_setting("official_feed_last_post_id", "14091")
+        self.assertEqual(self.db.get_bot_setting("official_feed_target_chat_id"), "-1001234567890")
+        self.assertEqual(self.db.get_bot_setting("official_feed_last_post_id"), "14091")
+        self.assertEqual(self.db.get_bot_setting("missing_setting", "fallback"), "fallback")
+
 
 class StateModelFallbackTests(unittest.TestCase):
     def test_get_model_name_loads_from_db_when_cache_misses(self):
