@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import pkgutil
 from html import escape
 import prompt
@@ -14,6 +15,7 @@ from config import MODEL_LIST, DEFAULT_MODELS, refresh_ollama_models
 from handlers.help import help_cmd
 
 AVAILABLE_PROMPTS = sorted([name for _, name, _ in pkgutil.iter_modules(prompt.__path__)])
+logger = logging.getLogger(__name__)
 
 # 导入数据库函数
 try:
@@ -21,6 +23,9 @@ try:
     DB_AVAILABLE = True
 except ImportError:
     DB_AVAILABLE = False
+
+# Agnes 的模型目录依 Key 动态变化；只缓存本次菜单能用的模型键。
+_AGNES_DISCOVERED_MODEL_KEYS = set()
 
 
 async def set_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -37,6 +42,7 @@ async def set_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<b>Gemini:</b> <code>/setkey gemini AI_xxxxxx</code>\n"
             "<b>Grok (xAI):</b> <code>/setkey grok xai-xxxxxx</code>\n\n"
             "<b>Agnes AI:</b> <code>/setkey agnes your_api_key</code>\n"
+            "<b>Tavily 搜索:</b> <code>/setkey tavily tvly-xxxxxx</code>\n"
             "<b>Ollama:</b> 本地服务无需 Key，请直接启动 Ollama。\n\n"
             "开拓者，可以同时配置多个哦！",
             parse_mode="HTML"
@@ -96,11 +102,22 @@ async def set_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await update.message.reply_text("「这个 Agnes AI Key 好像太短了，请检查一下哦～」")
 
+    elif api_type == "tavily":
+        if new_key.startswith("tvly-") and len(new_key) > 15:
+            if DB_AVAILABLE:
+                set_user_api_key(user_id, "tavily", new_key)
+            if user_id not in user_keys or not isinstance(user_keys[user_id], dict):
+                user_keys[user_id] = {}
+            user_keys[user_id]["tavily"] = new_key
+            await update.message.reply_text("「Tavily 搜索钥匙绑定好啦！之后查网页就不用占 Gemini 的额度了～」")
+        else:
+            await update.message.reply_text("「这个 Tavily Key 格式不对哦，通常以 tvly- 开头。」")
+
     elif api_type == "ollama":
         await update.message.reply_text("「Ollama 是本地模型，不需要 API Key！启动 Ollama 后直接用 /model 选择就好啦～」")
     
     else:
-        await update.message.reply_text("「现在支持 groq、gemini、grok、agnes 和 ollama 哦～」")
+        await update.message.reply_text("「现在支持 groq、gemini、grok、agnes、tavily 和 ollama 哦～」")
 
 
 # 下面几个函数基本不变，只保留必要部分（已确认无冲突）
@@ -263,7 +280,8 @@ async def model_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     m = context.args[0].lower()
-    if m in MODEL_LIST:
+    if m in MODEL_LIST or (m.startswith("agnes-") and "image" not in m and "video" not in m):
+        MODEL_LIST.setdefault(m, {"api": "agnes", "model": m})
         user_model[user_id] = m
         api_type = MODEL_LIST[m]["api"]
         real_model = MODEL_LIST[m]["model"]
@@ -376,21 +394,24 @@ def build_prompt_menu(user_id: int):
 def _describe_model_capability(provider: str, model_name: str) -> str:
     if is_gemini_live_search_model(provider, model_name):
         return "实时全网搜索 + 前置 Wiki 路由 + 词条数据库缓存"
-    return "前置 Wiki 路由 + 词条数据库缓存（如需实时全网搜索可切回 Gemini）"
+    return "前置 Wiki 路由 + 词条数据库缓存（绑定 Tavily 后可独立实时搜索）"
 
 
 def build_provider_menu(user_id: int):
     current_model_key = get_model_name(user_id)
     current_real_model = DEFAULT_MODELS.get(current_model_key, current_model_key)
     fallback_key = DEFAULT_MODELS.get("fast", "gemini_fast")
-    model_info = MODEL_LIST.get(current_real_model, MODEL_LIST.get(fallback_key, MODEL_LIST["gemini_fast"]))
+    model_info = MODEL_LIST.get(current_real_model)
+    if model_info is None and isinstance(current_real_model, str) and current_real_model.startswith("agnes-"):
+        model_info = {"api": "agnes", "model": current_real_model}
+    model_info = model_info or MODEL_LIST.get(fallback_key, MODEL_LIST["gemini_fast"])
     current_api = model_info["api"].upper()
     current_raw_model = model_info["model"]
     current_model_name = prettify_model_name(current_raw_model)
     capability_note = (
         "🌐 实时全网搜索 + 前置 Wiki 路由 + 词条缓存"
         if is_gemini_live_search_model(model_info["api"], current_raw_model)
-        else "📚 前置 Wiki 路由 + 词条数据库缓存"
+        else "📚 前置 Wiki 路由 + 词条数据库缓存（可绑定 Tavily 独立搜索）"
     )
 
     help_text = (
@@ -399,7 +420,7 @@ def build_provider_menu(user_id: int):
         f"当前能力：{capability_note}\n\n"
         "💡 <b>模型能力提示：</b>\n"
         "• <b>Gemini</b>（默认）：支持<b>实时上网</b>聊最新情报，同时自带前置 Wiki 路由与词条缓存。\n"
-        "• <b>其他模型</b>（Groq / Grok / Agnes / Ollama）：不直连实时搜索引擎，但会自动通过<b>前置 Wiki 路由 + 数据库缓存</b>补全游戏新剧情与专有名词。"
+        "• <b>其他模型</b>（Groq / Grok / Agnes / Ollama）：配置 Tavily 搜索 Key 后可使用独立实时网页搜索；未配置时仍使用<b>前置 Wiki 路由 + 数据库缓存</b>。"
     )
     keyboard = [
         [InlineKeyboardButton("Gemini（默认 · 实时联网）", callback_data="model_api:gemini")],
@@ -412,10 +433,40 @@ def build_provider_menu(user_id: int):
     return help_text, InlineKeyboardMarkup(keyboard)
 
 
-def build_model_menu(provider: str):
+def _discover_agnes_models(user_id: int):
+    """读取当前用户 Agnes Key 可见的文字对话模型。"""
+    from core.llm import get_api_key, get_client
+
+    api_key = get_api_key(user_id, "agnes")
+    if not api_key:
+        return []
+    models = get_client("agnes", api_key).models.list().data
+    discovered = []
+    for item in models:
+        model_id = getattr(item, "id", "")
+        if not model_id or any(tag in model_id.lower() for tag in ("image", "video")):
+            continue
+        MODEL_LIST[model_id] = {"api": "agnes", "model": model_id}
+        discovered.append(model_id)
+    return discovered
+
+
+def build_model_menu(provider: str, user_id: int | None = None):
     if provider == "ollama":
         refresh_ollama_models()
     filtered = [k for k, v in MODEL_LIST.items() if v.get("api") == provider]
+    discovery_note = ""
+    if provider == "agnes" and user_id is not None:
+        try:
+            discovered = _discover_agnes_models(user_id)
+            _AGNES_DISCOVERED_MODEL_KEYS.clear()
+            _AGNES_DISCOVERED_MODEL_KEYS.update(discovered)
+            filtered = discovered
+            if not filtered:
+                discovery_note = "\n\n这个 Key 暂时没有返回可用于文字对话的模型。"
+        except Exception as exc:
+            logger.warning("Agnes 模型列表获取失败: %s", type(exc).__name__)
+            discovery_note = "\n\n暂时无法读取 Key 的模型列表，下面显示内置模型。"
     if not filtered:
         return None, None
 
@@ -432,7 +483,7 @@ def build_model_menu(provider: str):
 
     help_text = (
         f"已选择 <b>{provider.upper()}</b>，现在请选择具体模型：\n\n"
-        f"{provider_hint}"
+        f"{provider_hint}{discovery_note}"
     )
     keyboard = []
     for k in filtered:
@@ -475,8 +526,8 @@ async def model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("model_api:"):
         provider = data.split(":", 1)[1]
-        if provider == "ollama":
-            help_text, reply_markup = await asyncio.to_thread(build_model_menu, provider)
+        if provider in ("ollama", "agnes"):
+            help_text, reply_markup = await asyncio.to_thread(build_model_menu, provider, query.from_user.id)
         else:
             help_text, reply_markup = build_model_menu(provider)
         if help_text is None:

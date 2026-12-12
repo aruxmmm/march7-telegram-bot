@@ -190,6 +190,7 @@ def init_db():
                 gemini_key TEXT,
                 grok_key TEXT,
                 agnes_key TEXT,
+                tavily_key TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -199,6 +200,7 @@ def init_db():
         if USING_POSTGRES:
             cursor.execute("ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS grok_key TEXT")
             cursor.execute("ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS agnes_key TEXT")
+            cursor.execute("ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS tavily_key TEXT")
         else:
             try:
                 cursor.execute("ALTER TABLE user_api_keys ADD COLUMN grok_key TEXT")
@@ -206,6 +208,10 @@ def init_db():
                 pass  # 列已存在，忽略错误
             try:
                 cursor.execute("ALTER TABLE user_api_keys ADD COLUMN agnes_key TEXT")
+            except sqlite3.OperationalError:
+                pass  # 列已存在，忽略错误
+            try:
+                cursor.execute("ALTER TABLE user_api_keys ADD COLUMN tavily_key TEXT")
             except sqlite3.OperationalError:
                 pass  # 列已存在，忽略错误
 
@@ -336,7 +342,7 @@ def get_user_api_keys(user_id):
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     
-    cursor.execute("SELECT groq_key, gemini_key, grok_key, agnes_key FROM user_api_keys WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT groq_key, gemini_key, grok_key, agnes_key, tavily_key FROM user_api_keys WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
     conn.close()
     
@@ -350,6 +356,8 @@ def get_user_api_keys(user_id):
             keys['grok'] = row['grok_key']
         if row['agnes_key']:
             keys['agnes'] = row['agnes_key']
+        if row['tavily_key']:
+            keys['tavily'] = row['tavily_key']
         return keys
     return {}
 
@@ -389,6 +397,14 @@ def set_user_api_key(user_id, api_type, key):
             VALUES (?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 agnes_key = excluded.agnes_key,
+                updated_at = excluded.updated_at
+        """, (user_id, key, datetime.now()))
+    elif api_type == 'tavily':
+        cursor.execute("""
+            INSERT INTO user_api_keys (user_id, tavily_key, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                tavily_key = excluded.tavily_key,
                 updated_at = excluded.updated_at
         """, (user_id, key, datetime.now()))
     

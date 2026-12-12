@@ -65,6 +65,9 @@ class LoreCacheDatabaseTests(unittest.TestCase):
         self.db.clear_user_long_memory(123456, "march7")
         self.assertEqual(self.db.get_user_long_memory(123456, "march7"), "")
 
+        self.db.set_user_api_key(123456, "tavily", "tvly-test-search-key")
+        self.assertEqual(self.db.get_user_api_keys(123456)["tavily"], "tvly-test-search-key")
+
 
 class ConfigDefaultModelTests(unittest.TestCase):
     def test_default_models_prefer_gemini_when_key_present(self):
@@ -88,7 +91,138 @@ class ConfigDefaultModelTests(unittest.TestCase):
 
 
 class SearchRouterAndWikiTests(unittest.TestCase):
-    def test_skip_trivial_messages_and_clean_html(self):
+    def test_tavily_search_returns_cited_results_without_gemini(self):
+        import core.search as search
+
+        response = MagicMock()
+        response.json.return_value = {
+            "results": [
+                {
+                    "title": "5.0 官方预告",
+                    "url": "https://example.com/official",
+                    "content": "星穹列车下一站是无名域。",
+                }
+            ]
+        }
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.post.return_value = response
+
+        with patch.object(search.httpx, "Client", return_value=client) as mock_client:
+            result = search._fallback_gemini_web_search(
+                "通用",
+                "星穹铁道5.0下一站",
+                1,
+                lambda uid, provider: "tvly-test-search-key" if provider == "tavily" else None,
+                MagicMock(),
+            )
+
+        self.assertIsNotNone(result)
+        summary, source = result
+        self.assertIn("无名域", summary)
+        self.assertIn("https://example.com/official", summary)
+        self.assertEqual(source, "Tavily 实时网页搜索")
+        mock_client.assert_called_once()
+
+    def test_tavily_rejects_results_for_a_different_explicit_version(self):
+        import core.search as search
+
+        response = MagicMock()
+        response.json.return_value = {
+            "results": [{
+                "title": "4.8版本前瞻",
+                "url": "https://example.com/4-8",
+                "content": "下一站将前往某地。",
+            }]
+        }
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.post.return_value = response
+        with patch.object(search.httpx, "Client", return_value=client):
+            result = search._search_tavily_web(
+                "星穹铁道 5.0 下一站",
+                1,
+                lambda uid, provider: "tvly-test-search-key",
+            )
+        self.assertIsNone(result)
+
+    def test_web_search_tool_bypasses_stale_event_cache(self):
+        import core.search as search
+
+        with patch.object(
+            search,
+            "lookup_event_context",
+            return_value={"source": "Tavily", "summary": "version-specific search evidence"},
+        ) as lookup:
+            result = search.execute_web_search_tool(
+                "星穹铁道 5.0 下一站", 1, MagicMock(), MagicMock()
+            )
+        self.assertIn("version-specific search evidence", result)
+        self.assertTrue(lookup.call_args.kwargs["force_refresh"])
+
+    def test_openai_search_tool_keeps_user_specified_version(self):
+        import core.llm as llm
+
+        tool_call = {
+            "id": "call-1",
+            "function": {"name": "web_search_lore", "arguments": '{"query":"星穹铁道 下一站"}'},
+        }
+        with patch.object(llm, "execute_web_search_tool", return_value="evidence") as search_tool:
+            llm._execute_openai_tool_calls([tool_call], 1, "我是说5.0会去哪个星球")
+        self.assertIn("5.0", search_tool.call_args.args[0])
+    def test_explicit_search_request_overrides_router_no_search_and_refreshes(self):
+        import core.search as search
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = SimpleNamespace(
+            text=(
+                '{"need_search": false, "intent": "entity", "game": "通用", '
+                '"entities": [], "event_query": ""}'
+            )
+        )
+        plan = search.route_lore_plan(
+            user_input="昨天的前瞻直播已经有了啊，你上网搜搜就知道了",
+            memory="用户：二相乐园之后下一站去哪颗星球？",
+            user_id=1,
+            current_provider="gemini",
+            current_model_name="gemini-2.5-flash",
+            get_api_key_fn=lambda uid, provider: "fake-key" if provider == "gemini" else None,
+            get_client_fn=lambda provider, key: fake_client,
+        )
+
+        self.assertTrue(plan["need_search"])
+        self.assertEqual(plan["intent"], "web_search")
+        self.assertTrue(plan["force_refresh"])
+        self.assertIn("二相乐园", plan["event_query"])
+        self.assertIn("上网搜搜", plan["event_query"])
+        self.assertTrue(search._has_explicit_search_request("你去搜搜能搜到吗"))
+        self.assertFalse(search._has_explicit_search_request("不用上网搜，按你知道的回答"))
+
+    def test_grounding_sources_are_preserved_for_answer_context(self):
+        from core.search import _extract_grounding_sources
+
+        response = SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    grounding_metadata=SimpleNamespace(
+                        grounding_chunks=[
+                            SimpleNamespace(
+                                web=SimpleNamespace(title="官方公告", uri="https://example.com/official")
+                            ),
+                            SimpleNamespace(
+                                web=SimpleNamespace(title="官方公告", uri="https://example.com/official")
+                            ),
+                        ]
+                    )
+                )
+            ]
+        )
+        self.assertEqual(
+            _extract_grounding_sources(response),
+            [("官方公告", "https://example.com/official")],
+        )
+
+    def test_router_only_skips_empty_messages_and_cleans_html(self):
         from core.search import (
             _clean_wiki_html,
             _parse_wiki_sections,
@@ -96,8 +230,9 @@ class SearchRouterAndWikiTests(unittest.TestCase):
             _should_skip_routing,
         )
 
-        self.assertTrue(_should_skip_routing("早安！"))
-        self.assertTrue(_should_skip_routing("发个贴纸"))
+        self.assertTrue(_should_skip_routing(""))
+        self.assertFalse(_should_skip_routing("早安！"))
+        self.assertFalse(_should_skip_routing("发个贴纸"))
         self.assertFalse(_should_skip_routing("刚过完翁法罗斯主线，白厄那里好虐"))
 
         cleaned = _clean_wiki_html(
@@ -176,6 +311,84 @@ class SearchRouterAndWikiTests(unittest.TestCase):
             self.assertIn("哀丽秘榭", entry["summary"])
             mock_fandom.assert_not_called()
 
+    def test_preview_followup_obeys_llm_search_decision(self):
+        import core.search as search
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = [
+            SimpleNamespace(
+                text=(
+                    '{"need_search": true, "intent": "plot_event", "game": "崩坏：星穹铁道", '
+                    '"entities": ["二相乐园"], "event_query": "崩坏星穹铁道 二相乐园 后续目的地", '
+                    '"search_community": true, "force_refresh": false}'
+                )
+            ),
+            SimpleNamespace(
+                text=(
+                    '{"need_search": true, "intent": "plot_event", "game": "崩坏：星穹铁道", '
+                    '"entities": ["二相乐园"], "event_query": "崩坏星穹铁道 二相乐园 后续目的地", '
+                    '"search_community": true, "force_refresh": false}'
+                )
+            ),
+            SimpleNamespace(
+                text='{"need_search": false, "intent": "entity", "game": "通用", "entities": [], "event_query": ""}'
+            ),
+        ]
+
+        plan = search.route_lore_plan(
+            user_input="你昨天看前瞻了吗，二相乐园之后要去哪里啊",
+            memory="",
+            user_id=1,
+            current_provider="agnes",
+            current_model_name="agnes-2.5-flash",
+            get_api_key_fn=lambda uid, provider: "fake-key" if provider == "gemini" else None,
+            get_client_fn=lambda provider, key: fake_client,
+        )
+
+        self.assertEqual(plan["game"], "崩坏：星穹铁道")
+        self.assertEqual(plan["intent"], "plot_event")
+        self.assertIn("二相乐园", plan["event_query"])
+        self.assertTrue(plan["search_community"])
+
+        with (
+            patch.object(
+                search,
+                "lookup_event_context",
+                return_value={
+                    "term": plan["event_query"],
+                    "summary": "最新前瞻提到后续目的地。",
+                    "source": "社区与全网实时检索",
+                    "is_event": True,
+                },
+            ) as mock_event,
+            patch.object(search, "lookup_lore_entry", return_value=None),
+        ):
+            context = search.retrieve_lore_context(
+                user_input="你昨天看前瞻了吗，二相乐园之后要去哪里啊",
+                memory="",
+                user_id=1,
+                current_provider="agnes",
+                current_model_name="agnes-2.5-flash",
+                get_api_key_fn=lambda uid, provider: "fake-key" if provider == "gemini" else None,
+                get_client_fn=lambda provider, key: fake_client,
+            )
+
+        mock_event.assert_called_once()
+        self.assertIn("最新前瞻提到后续目的地", context)
+
+        no_search_plan = search.route_lore_plan(
+            user_input="你昨天看前瞻了吗，二相乐园之后要去哪里啊",
+            memory="",
+            user_id=1,
+            current_provider="agnes",
+            current_model_name="agnes-2.5-flash",
+            get_api_key_fn=lambda uid, provider: "fake-key" if provider == "gemini" else None,
+            get_client_fn=lambda provider, key: fake_client,
+        )
+        self.assertFalse(no_search_plan["need_search"])
+        self.assertEqual(no_search_plan["entities"], [])
+        self.assertEqual(no_search_plan["event_query"], "")
+
     def test_non_gemini_falls_back_to_gemini_search_when_wiki_misses_and_caches(self):
         import core.search as search
 
@@ -242,25 +455,30 @@ class SearchRouterAndWikiTests(unittest.TestCase):
             self.assertIsNotNone(entry)
             self.assertIn("已经补全", entry["summary"])
 
-        # 2) 快路径精确匹配缓存免路由模型调用 + 强制刷新跳过快路径
+        # 2) Let the model decide whether to search before consulting the cache.
         with (
             patch.object(search, "_LORE_DB_AVAILABLE", True),
             patch.object(
                 search,
-                "list_lore_cache_entries",
-                return_value=[
-                    {
-                        "query_key": "崩坏：星穹铁道:白厄",
-                        "summary": "白厄是翁法罗斯的重要角色，来自哀丽秘榭，也是黄金裔中被称为救世主的核心人物，背负着漫长轮回的火种使命。",
-                        "source": "Fandom Wiki:白厄",
-                    }
-                ],
-            ),
+                "route_lore_plan",
+                return_value={
+                    "need_search": True,
+                    "intent": "entity",
+                    "game": "崩坏：星穹铁道",
+                    "entities": ["白厄"],
+                    "event_query": "",
+                    "search_community": False,
+                    "force_refresh": False,
+                },
+            ) as mock_router,
             patch.object(
                 search,
-                "route_lore_plan",
-                return_value={"intent": "entity", "game": "", "entities": [], "event_query": ""},
-            ) as mock_router,
+                "get_lore_cache",
+                return_value={
+                    "summary": "白厄是翁法罗斯的重要角色，来自哀丽秘榭，也是黄金裔中的救世主。",
+                    "source": "Fandom Wiki:白厄",
+                },
+            ),
         ):
             ctx = search.retrieve_lore_context(
                 "白厄是谁？",
@@ -272,11 +490,40 @@ class SearchRouterAndWikiTests(unittest.TestCase):
                 lambda prov, key: MagicMock(),
             )
             self.assertIn("哀丽秘榭", ctx)
-            mock_router.assert_not_called()
+            mock_router.assert_called_once()
 
-            # 强制刷新触发词应绕过快路径并调用路由
+        # The model's refresh decision controls whether a cached entry is reused.
+        with (
+            patch.object(
+                search,
+                "route_lore_plan",
+                return_value={
+                    "need_search": True,
+                    "intent": "entity",
+                    "game": "崩坏：星穹铁道",
+                    "entities": ["白厄"],
+                    "event_query": "",
+                    "search_community": False,
+                    "force_refresh": True,
+                },
+            ),
+            patch.object(search, "_LORE_DB_AVAILABLE", True),
+            patch.object(search, "get_lore_cache") as mock_cache,
+            patch.object(
+                search,
+                "_search_fandom_hsr",
+                return_value=(
+                    [{"title": "简介", "text": "白厄是翁法罗斯的重要角色和救世主。"}],
+                    "Fandom Wiki:白厄",
+                ),
+            ),
+            patch.object(search, "_search_moegirl_zh", return_value=([], "")),
+            patch.object(search, "_search_bwiki_hsr", return_value=("", "")),
+            patch.object(search, "_search_huiji_hsr", return_value=("", "")),
+            patch.object(search, "_search_wikipedia_zh", return_value=([], "")),
+        ):
             search.retrieve_lore_context(
-                "再查一下最新的白厄",
+                "任意表达，不依赖固定的刷新词",
                 "",
                 1,
                 "groq",
@@ -284,21 +531,16 @@ class SearchRouterAndWikiTests(unittest.TestCase):
                 lambda uid, prov: "fake-key",
                 lambda prov, key: MagicMock(),
             )
-            mock_router.assert_called_once()
+            mock_cache.assert_not_called()
 
-        # 3) Gemini 实时联网模型遇到明确非游戏生活查询跳过 Wiki 路由
-        self.assertTrue(
-            search._should_skip_routing("今天上海天气怎么样", "gemini", "gemini-2.5-flash")
-        )
-        self.assertFalse(
-            search._should_skip_routing("今天上海天气怎么样", "groq", "qwen/qwen3.8-27b")
-        )
+        # 3) Router no longer uses fixed keywords to exclude live-information questions.
+        self.assertFalse(search._should_skip_routing("今天上海天气怎么样"))
 
         # 4) 标题相关性校验：防止 Fandom 搜索用无关页面误拦截
         self.assertFalse(search._is_title_relevant("二相乐园", "石心十人"))
         self.assertTrue(search._is_title_relevant("白厄", "白厄/故事"))
 
-        # 5) 社区触发词可为非 Gemini 模型并发补充社区讨论摘要
+        # 5) A router-selected community lookup can supplement wiki results.
         with (
             patch.object(search, "_LORE_DB_AVAILABLE", False),
             patch.object(
@@ -325,6 +567,7 @@ class SearchRouterAndWikiTests(unittest.TestCase):
                 lambda uid, prov: "fake-key",
                 lambda prov, key: MagicMock(),
                 user_input="米游社社区大家怎么看新世界最新剧情？",
+                include_community=True,
             )
             self.assertIsNotNone(entry)
             self.assertIn("社区最新讨论", entry["summary"])
@@ -392,6 +635,13 @@ class GeminiLiveSearchAndMenuTests(unittest.TestCase):
         self.assertFalse(llm.is_gemini_live_search_model("gemini", "gemma-4-31b-it"))
         self.assertFalse(llm.is_gemini_live_search_model("groq", "gemini-2.5-flash"))
 
+        with patch.object(
+            llm,
+            "get_api_key",
+            side_effect=lambda user_id, provider: "tvly-test-key" if provider == "tavily" else None,
+        ):
+            self.assertTrue(llm._should_enable_openai_lore_tool("agnes", 1, True))
+
         mock_client = MagicMock()
         mock_client.models.generate_content.return_value = SimpleNamespace(text="嘿嘿，我知道！")
         with (
@@ -426,6 +676,7 @@ class GeminiLiveSearchAndMenuTests(unittest.TestCase):
             self.assertEqual(provider, "groq")
             self.assertIn("前置检索参考资料", system_prompt)
             self.assertIn("刚推到3.1", system_prompt)
+            self.assertIn("当前日期", system_prompt)
 
     def test_long_memory_extraction_and_clearcache_command(self):
         import asyncio
@@ -557,6 +808,73 @@ class GeminiLiveSearchAndMenuTests(unittest.TestCase):
             self.assertEqual(res, "哦哦我想起来了，二相乐园那段！")
             mock_exec.assert_called_once()
             self.assertEqual(agnes_client.chat.completions.create.call_count, 2)
+            first_system_prompt = agnes_client.chat.completions.create.call_args_list[0].kwargs["messages"][0]["content"]
+            self.assertIn("web_search_lore", first_system_prompt)
+            self.assertIn("用户明确要求上网/联网搜索", first_system_prompt)
+
+    def test_textual_tool_markup_is_executed_and_not_returned(self):
+        import core.llm as llm
+
+        markup = (
+            "<tool_call><function=web_search_lore><parameter=query>"
+            "崩坏星穹铁道 当前版本 下一站新角色 官方"
+            "</parameter></function></tool_call>"
+        )
+        first_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=markup, tool_calls=None))]
+        )
+        second_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="查到啦，下一站是无名域。", tool_calls=None))]
+        )
+        client = MagicMock()
+        client.chat.completions.create.side_effect = [first_resp, second_resp]
+
+        with (
+            patch.object(llm, "get_api_key", side_effect=lambda uid, provider: "tvly-test-key" if provider == "tavily" else None),
+            patch.object(llm, "get_client", return_value=client),
+            patch.object(llm, "execute_web_search_tool", return_value="官方资料：下一站是无名域。") as mock_search,
+        ):
+            reply = llm.call_model("agnes", "agnes-2.5-flash", 1, "sys", "下一站是谁？上网搜搜")
+
+        self.assertEqual(reply, "查到啦，下一站是无名域。")
+        mock_search.assert_called_once()
+        self.assertEqual(
+            mock_search.call_args.args[:2],
+            ("崩坏星穹铁道 当前版本 下一站新角色 官方", 1),
+        )
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+        self.assertNotIn("<tool_call>", reply)
+
+    def test_streamed_textual_tool_markup_is_not_shown_to_user(self):
+        import core.llm as llm
+
+        markup = (
+            "<tool_call><function=web_search_lore><parameter=query>"
+            "崩坏星穹铁道 当前日期 最新版本 官方"
+            "</parameter></function></tool_call>"
+        )
+        first_stream = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=markup, tool_calls=None))])
+        ]
+        second_stream = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="现在线索找到了。", tool_calls=None))])
+        ]
+        client = MagicMock()
+        client.chat.completions.create.side_effect = [first_stream, second_stream]
+        chunks = []
+
+        with (
+            patch.object(llm, "get_api_key", side_effect=lambda uid, provider: "tvly-test-key" if provider == "tavily" else None),
+            patch.object(llm, "get_client", return_value=client),
+            patch.object(llm, "execute_web_search_tool", return_value="官方搜索结果"),
+        ):
+            reply = llm.call_model_stream(
+                "agnes", "agnes-2.5-flash", 1, "sys", "下一站是谁？上网搜搜", chunks.append
+            )
+
+        self.assertEqual(reply, "现在线索找到了。")
+        self.assertEqual("".join(chunks), reply)
+        self.assertNotIn("<tool_call>", "".join(chunks))
 
         # 流式 tool_calls 追搜测试
         stream_turn_1 = [

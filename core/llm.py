@@ -12,6 +12,7 @@ from config import (
     GEMINI_API_KEY,
     GROK_API_KEY,
     AGNES_API_KEY,
+    TAVILY_API_KEY,
     AGNES_BASE_URL,
     OLLAMA_API_KEY,
     OLLAMA_BASE_URL,
@@ -25,6 +26,8 @@ import importlib
 import json
 import logging
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from collections.abc import Callable, Iterable
 from core.state import get_prompt_name
 
@@ -159,6 +162,8 @@ def get_api_key(user_id, provider):
         return OLLAMA_API_KEY
     elif provider == "agnes":
         return AGNES_API_KEY
+    elif provider == "tavily":
+        return TAVILY_API_KEY
 
     return None
 
@@ -357,7 +362,11 @@ def _build_reply_context(user_input, user_id, use_memory, image_data):
         model_key = DEFAULT_MODELS[model_key]
 
     fallback_key = DEFAULT_MODELS.get("fast", "gemini_fast")
-    config = MODEL_LIST.get(model_key, MODEL_LIST.get(fallback_key, MODEL_LIST["gemini_fast"]))
+    config = MODEL_LIST.get(model_key)
+    # 动态 Agnes 模型键就是模型 ID；按用户数据库中保存的值即可跨重启继续使用。
+    if config is None and isinstance(model_key, str) and model_key.startswith("agnes-"):
+        config = {"api": "agnes", "model": model_key}
+    config = config or MODEL_LIST.get(fallback_key, MODEL_LIST["gemini_fast"])
 
     provider = config["api"]
     model_name = config["model"]
@@ -375,6 +384,10 @@ def _build_reply_context(user_input, user_id, use_memory, image_data):
             system_prompt = prompt_mod.get_prompt(state, memory, "")
         except Exception as e:
             raise e
+    system_prompt += (
+        f"\n\n【当前日期】{_current_local_date()}（北京时间）。"
+        "处理‘现在、最近、最新、今年’等问题和构造联网查询时，以这个日期为准；不要沿用训练数据中的旧年份。"
+    )
     # ===== 4. 长期记忆档案（剧情进度与防剧透边界）=====
     if use_memory:
         try:
@@ -408,11 +421,19 @@ def _build_reply_context(user_input, user_id, use_memory, image_data):
         except Exception as exc:
             logger.debug("前置知识检索异常，已跳过: %s", exc)
 
+    system_prompt += (
+        "\n\n【先查清再回答】如果你发现自己不认识用户提到的名词、梗、人物、作品或事件，"
+        "或者准备回答‘你说的是什么’‘我不太确定’‘我不知道’这类内容是因为你缺少相关知识，"
+        "先使用当前可用的联网搜索能力查找线索，再结合上下文回答。搜索后仍无法确认，或存在多个合理指代时，"
+        "再简短询问用户具体指什么。只有用户表达本身确实有歧义、搜索也无法消除时才追问；不要把模型自身没查资料当成用户表达不清。"
+    )
+
     if provider in ("agnes", "grok", "groq"):
         system_prompt += (
-            "\n\n【追搜工具】如果用户提到新版本剧情反转、新角色关系或设定，"
-            "且现有参考资料没有明确覆盖，请先调用 web_search_lore 工具查最新剧情与社区讨论后再回答，"
-            "不要直接拿旧设定反问或质疑用户。"
+            "\n\n【联网搜索工具】用户明确要求联网、上网搜索、查网页或核实资料时，必须先调用 web_search_lore；"
+            "如果你因不认识名词、梗或事件而准备向用户表示疑惑，也先调用它查找线索。用户没有明确要求且你没有知识缺口时，"
+            "再根据问题语义判断是否需要最新信息、外部事实或补充资料。不要依赖固定关键词或主题清单；"
+            "纯闲聊、稳定常识和上下文已足够的问题无需主动搜索。"
         )
 
     if image_data:
@@ -550,15 +571,15 @@ _OPENAI_LORE_TOOL = {
     "function": {
         "name": "web_search_lore",
         "description": (
-            "联网检索《崩坏：星穹铁道》及其他游戏的最新主线剧情、版本活动、角色反转与玩家社区（米游社、B站、NGA等）讨论。"
-            "当现有参考资料缺少用户提到的新剧情或你不确定细节时调用。"
+            "联网检索任意主题的公开网页资料，包括时效性信息、事实核查、游戏剧情和社区讨论。"
+            "当回答需要最新或无法可靠确认的外部信息时调用；搜索词应保留用户问题所需的上下文。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "简洁准确的中文搜索关键词，例如：崩坏星穹铁道 二相乐园 阿哈 归寂 成为星神 剧情解析",
+                    "description": "简洁、具体且保留上下文的网页搜索查询，可涉及任意主题。",
                 }
             },
             "required": ["query"],
@@ -571,9 +592,22 @@ def _should_enable_openai_lore_tool(provider: str, user_id: int, enable_live_sea
     if not enable_live_search or provider not in ("agnes", "grok", "groq"):
         return False
     try:
-        return bool(get_api_key(user_id, "gemini"))
+        return bool(get_api_key(user_id, "tavily") or get_api_key(user_id, "gemini"))
     except Exception:
         return False
+
+
+def _add_openai_search_instructions(messages: list[dict], attach_tools: bool) -> None:
+    """Add tool-use policy at call time, including after automatic model fallback."""
+    if not attach_tools or not messages or messages[0].get("role") != "system":
+        return
+    messages[0]["content"] += (
+        "\n\n【本次调用可用的联网搜索工具】web_search_lore。用户明确要求上网/联网搜索、"
+        "或者你因不认识名词、梗、人物、作品或事件而准备向用户表示疑惑时，必须先调用该工具再回答。"
+        "把前文对话中的版本号、时间范围和主题带进查询。结果返回后，只有明确对应用户指定版本/时间的来源才能支持该部分结论；"
+        "旧版本结果不能回答新版本的问题。资料没有明确说目的地、角色或剧情时，不要根据标题、传闻或模型记忆推测补全，"
+        "应说明目前查不到可靠确认。工具没有返回资料时，不要声称已经搜到或核实。"
+    )
 
 
 def _build_openai_kwargs(provider: str, model_name: str, messages: list, stream: bool = False, attach_tools: bool = False) -> dict:
@@ -591,7 +625,34 @@ def _build_openai_kwargs(provider: str, model_name: str, messages: list, stream:
     return kwargs
 
 
-def _execute_openai_tool_calls(tool_calls: list[dict], user_id: int) -> list[dict]:
+def _latest_user_text(messages: list[dict]) -> str:
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return " ".join(
+                str(part.get("text") or "") for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+    return ""
+
+
+def _preserve_explicit_version(query: str, user_text: str) -> str:
+    """Keep a version explicitly named in the latest user turn in the search query."""
+    version_pattern = re.compile(r"(?<![\d.])\d{1,2}\.\d{1,2}(?:\.\d+)?(?![\d.])")
+    versions = version_pattern.findall(user_text or "")
+    additions = [version for version in versions if version not in query]
+    if additions:
+        return f"{query} 用户指定版本：{'、'.join(dict.fromkeys(additions))}"
+    return query
+
+
+def _execute_openai_tool_calls(
+    tool_calls: list[dict], user_id: int, user_text: str = ""
+) -> list[dict]:
     tool_messages = []
     for tc in tool_calls:
         tc_id = tc.get("id") or "call_lore"
@@ -607,6 +668,7 @@ def _execute_openai_tool_calls(tool_calls: list[dict], user_id: int) -> list[dic
             query = str(raw_args).strip()
 
         if name == "web_search_lore":
+            query = _preserve_explicit_version(query, user_text)
             result = execute_web_search_tool(query, user_id, get_api_key, get_client)
         else:
             result = f"未知工具：{name}"
@@ -621,6 +683,16 @@ def _execute_openai_tool_calls(tool_calls: list[dict], user_id: int) -> list[dic
 
 
 def _normalize_tool_call_obj(tc) -> dict:
+    if isinstance(tc, dict):
+        function = tc.get("function") or {}
+        return {
+            "id": tc.get("id") or "call_lore",
+            "type": "function",
+            "function": {
+                "name": function.get("name") or "",
+                "arguments": function.get("arguments") or "{}",
+            },
+        }
     func = getattr(tc, "function", None)
     return {
         "id": getattr(tc, "id", None) or "call_lore",
@@ -630,6 +702,37 @@ def _normalize_tool_call_obj(tc) -> dict:
             "arguments": getattr(func, "arguments", "") or "{}",
         },
     }
+
+
+_TEXT_WEB_SEARCH_CALL_RE = re.compile(
+    r"<tool_call>\s*<function=web_search_lore>\s*<parameter=query>\s*(.*?)\s*</parameter>\s*</function>\s*</tool_call>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _parse_text_web_search_calls(content: str) -> tuple[str, list[dict]]:
+    """Accept legacy textual tool-call markup without exposing it to Telegram."""
+    calls = []
+    for idx, match in enumerate(_TEXT_WEB_SEARCH_CALL_RE.finditer(content or "")):
+        query = match.group(1).strip()
+        if not query:
+            continue
+        calls.append(
+            {
+                "id": f"call_text_search_{idx}",
+                "type": "function",
+                "function": {
+                    "name": "web_search_lore",
+                    "arguments": json.dumps({"query": query}, ensure_ascii=False),
+                },
+            }
+        )
+    cleaned = _TEXT_WEB_SEARCH_CALL_RE.sub("", content or "").strip()
+    return cleaned, calls
+
+
+def _current_local_date() -> str:
+    return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y年%m月%d日")
 
 
 def _is_tool_unsupported_error(exc: Exception) -> bool:
@@ -696,6 +799,7 @@ def call_model(
         {"role": "user", "content": user_content},
     ]
     attach_tools = _should_enable_openai_lore_tool(provider, user_id, enable_live_search)
+    _add_openai_search_instructions(messages, attach_tools)
     create_kwargs = _build_openai_kwargs(
         provider, model_name, messages, stream=False, attach_tools=attach_tools
     )
@@ -711,23 +815,29 @@ def call_model(
 
     msg = response.choices[0].message
     tool_calls = getattr(msg, "tool_calls", None)
+    message_content = getattr(msg, "content", None) or ""
+    if attach_tools and not tool_calls:
+        message_content, textual_calls = _parse_text_web_search_calls(message_content)
+        if textual_calls:
+            logger.warning("%s returned textual search markup instead of native tool_calls; executing it safely", provider)
+            tool_calls = textual_calls
     if attach_tools and tool_calls:
         normalized_calls = [_normalize_tool_call_obj(tc) for tc in tool_calls]
         messages.append(
             {
                 "role": "assistant",
-                "content": getattr(msg, "content", None) or "",
+                "content": message_content,
                 "tool_calls": normalized_calls,
             }
         )
-        messages.extend(_execute_openai_tool_calls(normalized_calls, user_id))
+        messages.extend(_execute_openai_tool_calls(normalized_calls, user_id, _latest_user_text(messages)))
         followup_kwargs = _build_openai_kwargs(
             provider, model_name, messages, stream=False, attach_tools=False
         )
         response = client.chat.completions.create(**followup_kwargs)
         return response.choices[0].message.content
 
-    return msg.content
+    return message_content
 
 
 def call_model_stream(
@@ -800,6 +910,7 @@ def call_model_stream(
         {"role": "user", "content": user_content},
     ]
     attach_tools = _should_enable_openai_lore_tool(provider, user_id, enable_live_search)
+    _add_openai_search_instructions(messages, attach_tools)
     stream_kwargs = _build_openai_kwargs(
         provider, model_name, messages, stream=True, attach_tools=attach_tools
     )
@@ -825,7 +936,8 @@ def call_model_stream(
         text = getattr(delta, "content", None)
         if isinstance(text, str) and text:
             parts.append(text)
-            on_chunk(text)
+            if not attach_tools:
+                on_chunk(text)
         delta_tools = getattr(delta, "tool_calls", None)
         if attach_tools and delta_tools:
             for tc_delta in delta_tools:
@@ -847,19 +959,26 @@ def call_model_stream(
                     if getattr(func_delta, "arguments", None):
                         entry["function"]["arguments"] += func_delta.arguments
 
-    if tool_calls_by_index:
-        ordered_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
+    ordered_calls = [tool_calls_by_index[idx] for idx in sorted(tool_calls_by_index)]
+    first_turn_content = "".join(parts)
+    if attach_tools and not ordered_calls:
+        first_turn_content, textual_calls = _parse_text_web_search_calls(first_turn_content)
+        if textual_calls:
+            logger.warning("%s streamed textual search markup instead of native tool_calls; executing it safely", provider)
+            ordered_calls = textual_calls
+
+    if ordered_calls:
         for idx, tc in enumerate(ordered_calls):
             if not tc["id"]:
                 tc["id"] = f"call_lore_{idx}"
         messages.append(
             {
                 "role": "assistant",
-                "content": "".join(parts),
+                "content": first_turn_content,
                 "tool_calls": ordered_calls,
             }
         )
-        messages.extend(_execute_openai_tool_calls(ordered_calls, user_id))
+        messages.extend(_execute_openai_tool_calls(ordered_calls, user_id, _latest_user_text(messages)))
         followup_kwargs = _build_openai_kwargs(
             provider, model_name, messages, stream=True, attach_tools=False
         )
@@ -874,7 +993,9 @@ def call_model_stream(
                 on_chunk(text)
         return "".join(followup_parts)
 
-    return "".join(parts)
+    if first_turn_content and attach_tools:
+        on_chunk(first_turn_content)
+    return first_turn_content
 
 
 # =========================

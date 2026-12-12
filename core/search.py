@@ -6,6 +6,8 @@ import logging
 import re
 import time
 import urllib.parse
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -27,45 +29,22 @@ _BWIKI_SR_API = "https://wiki.biligame.com/sr/api.php"
 _HUIJI_SR_API = "https://starrail.huijiwiki.com/api.php"
 _WIKIPEDIA_ZH_API = "https://zh.wikipedia.org/w/api.php"
 
-_TRIVIAL_MESSAGE_RE = re.compile(
-    r"^(?:"
-    r"你好|您好|早|早安|午安|晚安|睡了|醒了|在吗|在不在|忙吗|"
-    r"吃饭了吗|吃了吗|睡了吗|在干嘛|在干什么|好累|好困|抱抱|摸摸头|拍张照|"
-    r"谢谢|感谢|辛苦了|好的|好呀|好哦|嗯+|哦+|啊+|哈哈+|嘿嘿+|"
-    r"贴纸|表情包|发个贴纸|发张表情包|hi|hello|hey|ok|okay|thx|thanks"
-    r")[!！?？~～.。…呀啦呢吧\s]*$",
-    re.IGNORECASE,
-)
-
-_NON_GAME_LIVE_RE = re.compile(
-    r"(?:(?:今天|明天|后天|最近)?.*?天气|天气预报|汇率|股价|股票|几点了|今日新闻|热搜|帮我翻译|翻译成|写个代码|报错|traceback)",
-    re.IGNORECASE,
-)
-
-_FORCE_REFRESH_RE = re.compile(
-    r"(?:再查一下|重新查|刷新.*?(?:缓存|百科|资料)|查一下最新的|刚更新)"
-)
-
 _STUB_HINT_RE = re.compile(
     r"(?:待补充|暂缺|敬请期待|尚未实装|词条尚未完善|暂无内容)"
 )
-
-_QUERY_WRAPPER_RE = re.compile(
-    r"(?:是谁|是什么|是啥|怎么回事|怎么样|介绍一下|介绍下|科普一下|了解一下|呢|啊|呀|吗|[?？!！。.~～\s])+$"
+_EXPLICIT_SEARCH_REQUEST_RE = re.compile(
+    r"(?:上网|联网|网上|网页|网络).{0,8}(?:搜|搜索|查|找)"
+    r"|(?:搜|搜索|查|找).{0,6}(?:一下|一下吧|一下子|看看|网页|网上|联网|网络)"
+    r"|(?:帮我|替我|请|麻烦|去).{0,8}(?:搜索|搜一下|搜搜|查一下|查查)"
 )
-
-_PLOT_HINT_RE = re.compile(
-    r"(?:剧情|故事|主线|支线|反转|结局|身世|剧透|发生了什么|怎么回事|为什么)"
+_EXPLICIT_SEARCH_OPT_OUT_RE = re.compile(
+    r"(?:别|不要|不用|不必|无需|不需要|先别).{0,10}(?:上网|联网|网上|网页|搜索|搜|查)"
 )
-
-_COMMUNITY_HINT_RE = re.compile(
-    r"(?:社区|论坛|贴吧|nga|b站|米游社|评价|风评|大家怎么|玩家|吐槽|热议|前瞻|pv|实机|刚出|最新|新版本|4\.\d)",
+_TEMPORAL_SEARCH_CUE_RE = re.compile(
+    r"最新|最近|当前|现在|今天|昨天|刚刚|即将|未来|下一站|下一个版本|后续",
     re.IGNORECASE,
 )
-
-_PLOT_CAUSAL_RE = re.compile(
-    r"(?:为什么|为啥|怎么会|最后|到底|结局|反转|发生了什么|变成|成为|背叛|死了|复活|真正目的|什么关系)"
-)
+_VERSION_RE = re.compile(r"(?<![\d.])\d{1,2}\.\d{1,2}(?:\.\d+)?(?![\d.])")
 
 _SCRIPT_STYLE_RE = re.compile(
     r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>",
@@ -156,16 +135,13 @@ _ALNUM_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}", re.IGNORECASE)
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 
 try:
-    from core.database import get_lore_cache, list_lore_cache_entries, set_lore_cache
+    from core.database import get_lore_cache, set_lore_cache
     _LORE_DB_AVAILABLE = True
 except ImportError:
     _LORE_DB_AVAILABLE = False
 
     def get_lore_cache(query_key: str, max_age_hours: int = 168):
         return None
-
-    def list_lore_cache_entries(limit: int = 100, max_age_hours: int = 168):
-        return []
 
     def set_lore_cache(query_key: str, summary: str, source: str = ""):
         return None
@@ -176,59 +152,38 @@ def is_gemini_live_search_model(provider: str | None, model_name: str | None) ->
     return (provider or "").lower() == "gemini" and str(model_name or "").startswith("gemini-")
 
 
-def _should_skip_routing(
-    user_input: str | None,
-    current_provider: str = "",
-    current_model_name: str = "",
-) -> bool:
+def _should_skip_routing(user_input: str | None) -> bool:
+    return not isinstance(user_input, str) or not user_input.strip()
+
+
+def _has_explicit_search_request(user_input: str | None) -> bool:
     if not isinstance(user_input, str):
-        return True
-    stripped = user_input.strip()
-    if len(stripped) < 3:
-        return True
-    if _TRIVIAL_MESSAGE_RE.match(stripped):
-        return True
-    if is_gemini_live_search_model(current_provider, current_model_name) and _NON_GAME_LIVE_RE.search(stripped):
-        return True
-    return False
+        return False
+    return bool(
+        _EXPLICIT_SEARCH_REQUEST_RE.search(user_input)
+        and not _EXPLICIT_SEARCH_OPT_OUT_RE.search(user_input)
+    )
 
 
-def _is_force_refresh_requested(user_input: str | None) -> bool:
-    return bool(isinstance(user_input, str) and _FORCE_REFRESH_RE.search(user_input))
+def _explicit_search_plan(user_input: str, memory: str) -> dict:
+    """Build a safe fallback plan when the user explicitly asked for web search."""
+    context = re.sub(r"\s+", " ", (memory or "").strip()[-600:])
+    question = re.sub(r"\s+", " ", user_input.strip())
+    query = f"{context} {question}".strip()[-900:]
+    return {
+        "need_search": True,
+        "intent": "web_search",
+        "game": "通用",
+        "entities": [],
+        "event_query": query,
+        "search_community": False,
+        "force_refresh": True,
+    }
 
 
 def _is_stub_summary(text: str) -> bool:
     stripped = (text or "").strip()
     return len(stripped) < 45 or bool(_STUB_HINT_RE.search(stripped))
-
-
-def _match_exact_cached_lore(
-    user_input: str,
-    prefer_story: bool,
-) -> dict | None:
-    """对“白厄是谁？”这类直接问已缓存词条的短消息走 0ms 缓存快路径，免去路由模型调用。"""
-    if not _LORE_DB_AVAILABLE or not isinstance(user_input, str):
-        return None
-    candidate = _QUERY_WRAPPER_RE.sub("", user_input.strip()).strip().lower()
-    if len(candidate) < 2:
-        return None
-    try:
-        entries = list_lore_cache_entries(limit=100, max_age_hours=_FULL_CACHE_TTL_HOURS)
-    except Exception:
-        return None
-
-    for item in entries:
-        qkey = item.get("query_key", "")
-        _, _, cached_term = qkey.partition(":")
-        if cached_term and cached_term == candidate:
-            rendered = _render_lore_summary(item.get("summary", ""), user_input, cached_term, prefer_story)
-            if rendered and not _is_stub_summary(rendered):
-                return {
-                    "term": cached_term,
-                    "summary": rendered,
-                    "source": f"{item.get('source', '')}（缓存快路径）".strip(),
-                }
-    return None
 
 
 def _normalize_cache_key(game: str, term: str) -> str:
@@ -567,14 +522,24 @@ def route_lore_plan(
     get_api_key_fn,
     get_client_fn,
 ) -> dict:
-    """双轨前置路由：区分实体百科查询 (entity) 与剧情事件检索 (plot_event)。"""
-    empty_plan = {"intent": "entity", "game": "", "entities": [], "event_query": ""}
-    if _should_skip_routing(user_input, current_provider, current_model_name):
+    """由模型判断是否需要检索，并选择词条查询或通用网页搜索。"""
+    empty_plan = {
+        "need_search": False,
+        "intent": "entity",
+        "game": "",
+        "entities": [],
+        "event_query": "",
+        "search_community": False,
+        "force_refresh": False,
+    }
+    if _should_skip_routing(user_input):
         return empty_plan
 
+    explicit_search = _has_explicit_search_request(user_input)
+    explicit_plan = _explicit_search_plan(user_input, memory) if explicit_search else None
     backend = _pick_router_backend(user_id, current_provider, current_model_name, get_api_key_fn)
     if not backend:
-        return empty_plan
+        return explicit_plan or empty_plan
 
     provider, model_name = backend
     api_key = get_api_key_fn(user_id, provider)
@@ -583,17 +548,21 @@ def route_lore_plan(
 
     recent_memory = (memory or "").strip()[-600:]
     router_prompt = (
-        "你是对话前置知识路由器。请判断用户最新消息是否涉及需要查阅资料才能准确理解的游戏剧情、专有名词、角色、地点、势力、版本活动或梗。\n"
-        "普通日常闲聊、问候、情绪倾诉、要求发贴纸/拍照、无需外部知识就能接上的对话，一律返回 need_search=false。\n"
-        "如果需要检索，请区分两种意图：\n"
-        "- \"entity\"：单纯询问某个人物/名词/地点是什么（例如“白厄是谁”“二相乐园是什么”）。\n"
-        "- \"plot_event\"：询问剧情因果、为什么、最后发生了什么、结局反转、人物关系变化（例如“最后阿哈为什么要让归寂变成星神”）。\n"
+        f"当前日期是 {datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y年%m月%d日')}（北京时间）。生成搜索查询时使用这个日期作为‘现在’，不要根据训练记忆猜测年份或月份。\n"
+        "你是对话前置知识路由器。阅读对话上下文和用户最新消息，判断回答是否需要外部资料。用户明确要求联网、上网搜索、查网页或核实资料时，必须 need_search=true，并把用户的问题整理成搜索查询；只有用户明确要求不要搜索时才遵从不搜索。其余情况下，根据问题本身是否需要最新信息、可核实的事实或当前上下文无法可靠确定的知识自行判断。不要依赖固定关键词表、预设主题清单，也不要只因为出现专有名词就搜索。任何领域都可能需要搜索，包括用户没有在示例或规则中列出的主题。\n"
+        "混合闲聊和事实问题时按事实问题判断；纯寒暄、情绪互动或现有上下文已足够回答时返回 need_search=false。\n"
+        "需要搜索时选择意图：\n"
+        "- \"entity\"：适合从百科/词条查找的稳定名词或设定，提供 entities。\n"
+        "- \"plot_event\"：游戏剧情/社区讨论，提供 event_query。\n"
+        "- \"web_search\"：其他需要网页检索的问题，包括时效性信息、非游戏问题、用户未列举的主题；提供完整、可直接搜索的 event_query。\n"
         "字段要求：\n"
-        "1. entities：提取 1~3 个适合查 Wiki 的简短专有名词（如 [\"阿哈\", \"归寂\"]）。\n"
-        "2. event_query：当 intent 为 \"plot_event\" 时，生成 1 条适合直接上搜索引擎/社区搜最新剧情的完整短句（带游戏名、核心角色和事件因果，如 \"崩坏星穹铁道 二相乐园 阿哈 归寂 成为星神 剧情解析\"）；entity 模式留空 \"\"。\n"
-        "3. game：属于《崩坏：星穹铁道》（含二相乐园、翁法罗斯、星神、阿哈、归寂、绝灭大君等）必须填 \"崩坏：星穹铁道\"（不要写成“崩坏：星穹3rd”）；其他游戏填对应游戏名；否则填 \"通用\"。\n"
+        "1. entities：提取 1~3 个最有助于检索的实体或短语；不需要实体时返回空数组。\n"
+        "2. event_query：intent 为 \"plot_event\" 或 \"web_search\" 时，生成可直接用于网页搜索的完整查询；其他情况返回空字符串。保留问题中的必要上下文；对于尚未确认的未来信息，要搜索证据而非假定其已确定。\n"
+        "3. search_community：当玩家讨论、观点或社区反应能实质性帮助回答时为 true，否则为 false。\n"
+        "4. force_refresh：用户要求搜索、询问最新/当前/未来/下一站，或提到明确版本号时为 true；旧缓存不能用于回答这些问题。\n"
+        "5. game：填写实体所属游戏；无法判断时填 \"通用\"。\n"
         "仅输出合法 JSON：\n"
-        '{"need_search": true/false, "intent": "entity/plot_event", "game": "崩坏：星穹铁道", "entities": ["词条1"], "event_query": "..."}\n\n'
+        '{"need_search": true/false, "intent": "entity/plot_event/web_search", "game": "游戏名/通用", "entities": ["实体"], "event_query": "...", "search_community": true/false, "force_refresh": true/false}\n\n'
         f"【最近对话片段】\n{recent_memory or '（无）'}\n\n"
         f"【用户最新消息】\n{user_input.strip()}"
     )
@@ -619,13 +588,28 @@ def route_lore_plan(
             raw_text = response.choices[0].message.content or ""
     except Exception as exc:
         logger.debug("前置路由判断失败，已降级跳过: %s", exc)
-        return empty_plan
+        return explicit_plan or empty_plan
 
     parsed = _extract_json_object(raw_text)
-    if not parsed or not parsed.get("need_search"):
+    if explicit_plan:
+        # Explicit user intent is a control instruction, not a topic heuristic.
+        # Keep the model-generated query when available, but never let its
+        # need_search=false decision suppress a direct request to search.
+        if parsed:
+            query = re.sub(r"\s+", " ", str(parsed.get("event_query") or "").strip())
+            if len(query) < 3:
+                raw_entities = parsed.get("entities")
+                if isinstance(raw_entities, list):
+                    query = " ".join(str(item).strip() for item in raw_entities if str(item).strip())
+            if len(query) >= 3:
+                explicit_plan["event_query"] = query
+        logger.info("用户明确要求联网搜索，已强制启用前置搜索")
+        return explicit_plan
+
+    if not parsed or parsed.get("need_search") is not True:
         return empty_plan
 
-    game = _normalize_game_name(str(parsed.get("game") or "崩坏：星穹铁道"))
+    game = _normalize_game_name(str(parsed.get("game") or "通用"))
     raw_entities = parsed.get("entities")
     if not isinstance(raw_entities, list):
         raw_entities = parsed.get("queries")
@@ -645,20 +629,29 @@ def route_lore_plan(
 
     intent = str(parsed.get("intent") or "entity").strip().lower()
     event_query = re.sub(r"\s+", " ", str(parsed.get("event_query") or "").strip())
-    if _PLOT_CAUSAL_RE.search(user_input or "") and (entities or event_query):
-        intent = "plot_event"
-    if intent == "plot_event" and not event_query and (entities or user_input):
+    if intent not in ("entity", "plot_event", "web_search"):
+        return empty_plan
+    if intent in ("plot_event", "web_search") and not event_query and (entities or user_input):
         prefix = "" if game == "通用" else f"{game} "
         event_query = f"{prefix}{' '.join(entities)} {user_input.strip()[:50]}".strip()
 
     if not entities and not event_query:
         return empty_plan
 
+    requires_freshness = bool(
+        _TEMPORAL_SEARCH_CUE_RE.search(user_input)
+        or _TEMPORAL_SEARCH_CUE_RE.search(event_query)
+        or _VERSION_RE.search(user_input)
+        or _VERSION_RE.search(event_query)
+    )
     return {
-        "intent": intent if intent in ("entity", "plot_event") else "entity",
+        "need_search": True,
+        "intent": intent,
         "game": game,
         "entities": entities,
         "event_query": event_query,
+        "search_community": parsed.get("search_community") is True,
+        "force_refresh": parsed.get("force_refresh") is True or requires_freshness,
     }
 
 
@@ -895,6 +888,70 @@ def _search_wikipedia_zh(term: str, client: httpx.Client) -> tuple[list[dict[str
     return [], ""
 
 
+def _search_tavily_web(
+    query: str,
+    user_id: int,
+    get_api_key_fn,
+) -> tuple[str, str] | None:
+    """Search with the dedicated Tavily API, independent of any chat-model quota."""
+    api_key = get_api_key_fn(user_id, "tavily")
+    if not isinstance(api_key, str) or not api_key.startswith("tvly-"):
+        return None
+
+    versions = _VERSION_RE.findall(query)
+    search_query = query
+    if _TEMPORAL_SEARCH_CUE_RE.search(query):
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y年%m月%d日")
+        search_query = f"{query} 截至{today} 最新官方公告"
+
+    try:
+        with httpx.Client(
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=8.0,
+            follow_redirects=True,
+            trust_env=False,
+        ) as client:
+            response = client.post(
+                "https://api.tavily.com/search",
+                json={
+                    "query": search_query,
+                    "search_depth": "advanced",
+                    "topic": "general",
+                    "max_results": 5,
+                    "include_answer": False,
+                    "include_raw_content": False,
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+
+        lines = []
+        for item in payload.get("results") or []:
+            title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()
+            url = str(item.get("url") or "").strip()
+            content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+            if versions and not any(version in f"{title} {content}" for version in versions):
+                continue
+            if not (title or content or url):
+                continue
+            line = f"- {title or '网页'}：{content[:320]}"
+            published_date = str(item.get("published_date") or "").strip()
+            if published_date:
+                line += f" 发布日期：{published_date}"
+            if url:
+                line += f" 来源：{url}"
+            lines.append(line)
+            if len(lines) >= 5:
+                break
+
+        if lines:
+            return "\n".join(lines), "Tavily 实时网页搜索"
+        return None
+    except Exception as exc:
+        logger.warning("Tavily 搜索失败，将尝试备用搜索源: %s", exc)
+        return None
+
+
 def _fallback_gemini_web_search(
     game: str,
     term: str,
@@ -903,7 +960,11 @@ def _fallback_gemini_web_search(
     get_client_fn,
     prefer_community: bool = False,
 ) -> tuple[str, str]:
-    """当 Wiki 未收录或需要社区最新讨论时，借用 Gemini Google Search 检索社区与全网信息并入库。"""
+    """Use Tavily first, then Gemini Google Search, for current web information."""
+    tavily_result = _search_tavily_web(term, user_id, get_api_key_fn)
+    if tavily_result:
+        return tavily_result
+
     gemini_key = get_api_key_fn(user_id, "gemini")
     if not gemini_key:
         return "", ""
@@ -916,16 +977,20 @@ def _fallback_gemini_web_search(
         if game and game != "通用":
             if prefer_community:
                 prompt = (
-                    f"请联网检索《{game}》中关于「{term}」的官方设定以及米游社、B站、NGA、贴吧等玩家社区最新剧情讨论、梗和热议观点"
-                    "（320字以内，重点提炼最新剧情脉络与社区共识，只要客观信息，不要寒暄）："
+                    f"请联网搜索并回答这个问题：{term}。主题属于《{game}》。"
+                    "优先查官方公告、官方直播/预告和原始发布页面，再参考可靠社区资料。确认版本号、日期和专有名词；"
+                    "只写来源能支持的结论，区分已确认信息与推测，找不到证据时明确说明。中文回答，最多320字。"
                 )
             else:
                 prompt = (
-                    f"请联网检索并总结「{game}」中「{term}」的核心设定、身份或最新剧情要点"
-                    "（若百科未收录，请参考米游社、B站、NGA等玩家社区讨论，300字以内，只要客观事实）："
+                    f"请联网搜索并回答这个问题：{term}。主题属于《{game}》。"
+                    "优先官方资料，核对版本、日期和专有名词；只写来源能支持的结论，区分事实与推测。中文回答，最多300字。"
                 )
         else:
-            prompt = f"请联网总结「{term}」的核心含义、近期讨论或最新背景（280字以内，只要客观事实）："
+            prompt = (
+                f"请联网搜索并回答这个问题：{term}。优先官方公告和原始来源，再参考可靠的近期资料。"
+                "核对日期与专有名词，只写来源能支持的结论，区分事实与推测；找不到证据时明确说明。中文回答，最多280字。"
+            )
         response = client.models.generate_content(
             model=model_name,
             contents=prompt,
@@ -936,13 +1001,36 @@ def _fallback_gemini_web_search(
             ),
         )
         summary = _SPACE_RE.sub(" ", (response.text or "")).strip()
-        if len(summary) > _MAX_SUMMARY_CHARS:
-            summary = _trim_at_sentence_boundary(summary, _MAX_SUMMARY_CHARS)
+        sources = _extract_grounding_sources(response)
+        source_suffix = "\n来源：" + "；".join(
+            f"{title}（{url}）" if title else url for title, url in sources[:3]
+        ) if sources else ""
+        summary_limit = max(250, _MAX_SUMMARY_CHARS - len(source_suffix))
+        if len(summary) > summary_limit:
+            summary = _trim_at_sentence_boundary(summary, summary_limit)
+        summary = f"{summary}{source_suffix}"
         source_label = "社区与全网实时检索" if prefer_community else "Google实时检索"
         return (summary, source_label) if summary else ("", "")
     except Exception as exc:
         logger.debug("Gemini 后台检索兜底失败: %s", exc)
         return "", ""
+
+
+def _extract_grounding_sources(response) -> list[tuple[str, str]]:
+    """Extract Google Search grounding links so downstream answers can verify claims."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for candidate in getattr(response, "candidates", None) or []:
+        metadata = getattr(candidate, "grounding_metadata", None)
+        for chunk in getattr(metadata, "grounding_chunks", None) or []:
+            web = getattr(chunk, "web", None)
+            url = str(getattr(web, "uri", "") or "").strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            title = re.sub(r"\s+", " ", str(getattr(web, "title", "") or "")).strip()
+            found.append((title, url))
+    return found
 
 
 def _is_hsr_topic(game: str) -> bool:
@@ -961,15 +1049,15 @@ def lookup_lore_entry(
     prefer_story: bool = False,
     user_input: str = "",
     force_refresh: bool = False,
+    include_community: bool = False,
 ) -> dict | None:
     """优先查本地数据库缓存，未命中再并发查 Wiki，必要时联动社区/全网检索并写入缓存。"""
-    prefer_community = bool(_COMMUNITY_HINT_RE.search(user_input or ""))
-    cache_key = _normalize_cache_key(game, f"{term}:community" if prefer_community else term)
-    cache_ttl_hours = 24 if prefer_community else _FULL_CACHE_TTL_HOURS
+    cache_key = _normalize_cache_key(game, f"{term}:community" if include_community else term)
+    cache_ttl_hours = 24 if include_community else _FULL_CACHE_TTL_HOURS
     if _LORE_DB_AVAILABLE and not force_refresh:
         try:
             cached = get_lore_cache(cache_key, max_age_hours=cache_ttl_hours)
-            if not cached and prefer_community:
+            if not cached and include_community:
                 cached = None
             if cached and cached.get("summary"):
                 rendered = _render_lore_summary(cached["summary"], user_input, term, prefer_story)
@@ -1016,10 +1104,10 @@ def lookup_lore_entry(
             return fn(client)
 
     wiki_deadline = time.monotonic() + _WIKI_HTTP_TIMEOUT + 0.4
-    wiki_executor = ThreadPoolExecutor(max_workers=len(wiki_specs) + (1 if prefer_community else 0))
+    wiki_executor = ThreadPoolExecutor(max_workers=len(wiki_specs) + (1 if include_community else 0))
     community_future = None
     try:
-        if prefer_community and not is_gemini_live_search_model(current_provider, current_model_name):
+        if include_community and not is_gemini_live_search_model(current_provider, current_model_name):
             community_future = wiki_executor.submit(
                 _fallback_gemini_web_search,
                 game,
@@ -1073,7 +1161,7 @@ def lookup_lore_entry(
         cache_payload = _serialize_lore_sections(sections)
     elif not is_gemini_live_search_model(current_provider, current_model_name):
         summary, source = _fallback_gemini_web_search(
-            game, term, user_id, get_api_key_fn, get_client_fn, prefer_community=prefer_community
+            game, term, user_id, get_api_key_fn, get_client_fn, prefer_community=include_community
         )
         cache_payload = summary
 
@@ -1142,22 +1230,24 @@ def execute_web_search_tool(
     get_api_key_fn,
     get_client_fn,
 ) -> str:
-    """供 OpenAI 兼容模型（Agnes / Groq / Grok）自主追搜最新剧情与社区讨论的工具函数。"""
+    """供模型按需搜索网页并返回简短参考资料。"""
     clean_query = re.sub(r"\s+", " ", (query or "").strip())
     if not clean_query:
-        return "搜索词为空，请提供具体的角色名或剧情关键词。"
+        return "搜索词为空，请提供具体的问题或关键词。"
 
     result = lookup_event_context(
-        "崩坏：星穹铁道",
+        "通用",
         clean_query,
         user_id,
         get_api_key_fn,
         get_client_fn,
-        force_refresh=False,
+        # A model-triggered web search is a request for fresh evidence. Never
+        # serve the 24-hour event cache for an explicit tool invocation.
+        force_refresh=True,
     )
     if result and result.get("summary"):
         return f"[{result.get('source') or '社区与全网实时检索'}] {result['summary']}"
-    return "暂未检索到更明确的最新公开剧情资料；若不确定，请顺着用户描述自然接话，不要强行否定用户。"
+    return "暂未检索到可靠的公开资料；若不确定，请明确保留不确定性。"
 
 
 def format_lore_context(entries: list[dict]) -> str:
@@ -1185,6 +1275,8 @@ def format_lore_context(entries: list[dict]) -> str:
         + "\n\n【参考资料使用规则】\n"
         "- 请把以上内容自然消化成你自己知道或听过的事情，用当前角色的口吻聊出来。\n"
         "- 若早期 Wiki 词条简介与“最新剧情/社区解析”存在后续反转或推进，以最新剧情进展为准，不要拿旧设定去否定用户。\n"
+        "- 若最新检索资料附有来源链接，优先按一手来源中的版本号、日期和结论作答；不要用模型旧记忆覆盖较新的来源。\n"
+        "- 只有本轮确实收到前置检索资料或搜索工具结果时，才能说自己查过或核实过；没有结果就坦白说明。\n"
         "- 禁止说出“根据搜索结果”“Wiki显示”“资料中提到”等出戏表达，也不要整段复读原文。\n"
         "- 顺着用户当前聊到的剧情进度回应，不要主动剧透用户还没提到的后续反转。\n"
         "- 若参考资料与用户说法仍有差异或信息不足，不要硬编。"
@@ -1200,17 +1292,9 @@ def retrieve_lore_context(
     get_api_key_fn,
     get_client_fn,
 ) -> str:
-    """双轨前置路由 + 并发查 Wiki 与剧情事件/社区讨论，超时或异常时静默降级返回空字符串。"""
-    if _should_skip_routing(user_input, current_provider, current_model_name):
+    """由前置路由决定是否查询词条或进行网页搜索，执行检索后返回参考资料。"""
+    if _should_skip_routing(user_input):
         return ""
-
-    prefer_story = bool(_PLOT_HINT_RE.search(user_input or ""))
-    force_refresh = _is_force_refresh_requested(user_input)
-
-    if not force_refresh and not _PLOT_CAUSAL_RE.search(user_input or "") and not _COMMUNITY_HINT_RE.search(user_input or ""):
-        fast_hit = _match_exact_cached_lore(user_input, prefer_story)
-        if fast_hit:
-            return format_lore_context([fast_hit])
 
     plan = route_lore_plan(
         user_input,
@@ -1224,16 +1308,15 @@ def retrieve_lore_context(
     game = plan["game"]
     queries = plan["entities"]
     event_query = plan["event_query"]
+    prefer_story = plan["intent"] == "plot_event"
+    search_community = plan.get("search_community") is True
+    force_refresh = plan.get("force_refresh") is True
     if not queries and not event_query:
         return ""
 
     entries: list[dict] = []
     deadline = time.monotonic() + _TOTAL_LOOKUP_TIMEOUT
-    should_run_event = bool(
-        plan["intent"] == "plot_event"
-        and event_query
-        and current_model_name != MODEL_LIST.get("gemini_2_5_flash_lite", {}).get("model", "gemini-2.5-flash-lite")
-    )
+    should_run_event = bool(plan["intent"] in ("plot_event", "web_search") and event_query)
 
     worker_count = max(1, min(4, len(queries) + (1 if should_run_event else 0)))
     executor = ThreadPoolExecutor(max_workers=worker_count)
@@ -1265,6 +1348,7 @@ def retrieve_lore_context(
                     prefer_story,
                     user_input,
                     force_refresh,
+                    include_community=search_community,
                 )
             )
         for future in futures:

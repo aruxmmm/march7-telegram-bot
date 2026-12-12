@@ -139,7 +139,7 @@ async def send_fallback_notice(
 
     setkey_cmd = "/setkey &lt;提供商&gt; &lt;密钥&gt;"
     scope_tip = (
-        f"• 发送 <code>{setkey_cmd}</code>（支持 <code>gemini</code>、<code>groq</code>、<code>grok</code>、<code>agnes</code>）\n"
+        f"• 发送 <code>{setkey_cmd}</code>（支持 <code>gemini</code>、<code>groq</code>、<code>grok</code>、<code>agnes</code>、<code>tavily</code>）\n"
         if is_private_chat
         else f"• 请<b>私聊本姑娘</b>发送 <code>{setkey_cmd}</code> 绑定个人密钥（避免在群里泄露 Token）\n"
     )

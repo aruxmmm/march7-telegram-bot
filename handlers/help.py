@@ -7,7 +7,7 @@ from telegram.error import EndPointNotFound
 from telegram.ext import ContextTypes
 from core.state import user_model, get_prompt_name
 from core.search import is_gemini_live_search_model
-from config import user_keys, MODEL_LIST, DEFAULT_MODELS
+from config import user_keys, MODEL_LIST, DEFAULT_MODELS, TAVILY_API_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +74,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if DB_AVAILABLE:
         user_api_keys_db = await asyncio.to_thread(get_user_api_keys, user_id)
         apis = list(user_api_keys_db.keys()) if user_api_keys_db else []
+        has_tavily_key = bool(TAVILY_API_KEY or (user_api_keys_db and user_api_keys_db.get("tavily")))
         key_status = f"个人私有 ({', '.join([x.upper() for x in apis])})" if apis else "公共额度 (默认)"
     else:
         user_api_keys = user_keys.get(user_id, {})
+        has_tavily_key = bool(TAVILY_API_KEY or (isinstance(user_api_keys, dict) and user_api_keys.get("tavily")))
         if isinstance(user_api_keys, str):
             key_status = "个人私有 (Groq)"
         elif isinstance(user_api_keys, dict):
@@ -99,7 +101,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw_api = MODEL_LIST[model]["api"]
     api = raw_api.upper()
     knowledge_mode = (
-        "实时联网 + 前置 Wiki 路由 + 词条缓存"
+        "Tavily 独立实时搜索 + 前置 Wiki 路由 + 词条缓存"
+        if has_tavily_key
+        else "Gemini 实时联网 + 前置 Wiki 路由 + 词条缓存"
         if is_gemini_live_search_model(raw_api, real_model)
         else "前置 Wiki 路由 + 词条数据库缓存"
     )
@@ -126,7 +130,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/model — 查看并切换模型\n"
         "/model 模型名 — 直接切换到指定模型\n\n"
         "🔑 账户与统计\n"
-        "/setkey 提供商 密钥 — 设置个人 API Key（groq、gemini、grok、agnes）\n"
+        "/setkey 提供商 密钥 — 设置个人 API Key（groq、gemini、grok、agnes、tavily）\n"
         "/resetquota — 删除个人 API Key，改用公共额度\n"
         "/stats — 查看使用统计\n\n"
 
