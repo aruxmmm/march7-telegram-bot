@@ -4,7 +4,7 @@ import os
 import time
 from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, MenuButtonCommands, Update
 from telegram.error import NetworkError, TelegramError
-from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, CallbackQueryHandler, TypeHandler, filters
+from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, CallbackQueryHandler, TypeHandler, ApplicationHandlerStop, filters
 from telegram.request import HTTPXRequest
 from config import TELEGRAM_TOKEN
 from handlers.commands import start_cmd, ask_cmd, reset_cmd, memory_cmd, state_cmd, resetquota_cmd, clearcache_cmd, model_cmd, model_callback, set_key, prompt_cmd
@@ -66,6 +66,14 @@ async def post_init(application):
     application.bot_data["official_feed_task"] = asyncio.create_task(
         official_feed_poller(application), name="official-feed-poller"
     )
+
+
+async def ignore_bot_senders(update, context):
+    """Prevent messages from other bots from starting bot-to-bot reply loops."""
+    user = update.effective_user
+    if user and user.is_bot:
+        logger.info("Ignoring update from bot sender user_id=%s", user.id)
+        raise ApplicationHandlerStop
 
 
 async def post_shutdown(application):
@@ -290,6 +298,9 @@ def main():
         .post_shutdown(post_shutdown)
         .build()
     )
+
+    # Drop bot-authored updates before any command or chat handler can respond.
+    app.add_handler(TypeHandler(Update, ignore_bot_senders), group=-3)
 
     # 指令 Handler (必须在 MessageHandler 之前)
     app.add_handler(TypeHandler(Update, bind_notification_channel), group=-2)
