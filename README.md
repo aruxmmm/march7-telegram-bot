@@ -33,7 +33,7 @@
 如果你是第一次使用，请按照以下步骤操作：
 
 1. **寻找机器人**：你可以使用[![Telegram Bot](https://img.shields.io/badge/Telegram-Bot-blue?style=for-the-badge&logo=telegram)](https://t.me/march7_ai_bot)，或者在 Telegram 搜索 `@march7_ai_bot` 并点击 `Start`。
-2. **配置模型**：配置任意一个云端 API Key，或启动本地 Ollama。默认模型为 Agnes 2.5 Flash。
+2. **配置模型（可选）**：配置任意一个云端 API Key，或启动本地 Ollama。默认模型为 Agnes 2.5 Flash。
 3. **绑定 Key（可选）**：私聊机器人发送 `/setkey groq gsk_你的Key`。
 4. **开始聊天**：直接发消息，开始聊天吧！
 
