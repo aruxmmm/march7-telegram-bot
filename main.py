@@ -12,6 +12,7 @@ from handlers.help import help_cmd
 from handlers.chat import handle_normal_chat, regenerate_cmd
 from handlers.stats import stats_cmd
 from handlers.official_feed import bind_notification_channel, feed_status_cmd, official_feed_poller
+from handlers.channel_broadcast import channel_broadcast_enabled, tochannel_cmd
 
 # 启动时初始化数据库和加载数据
 try:
@@ -43,6 +44,8 @@ COMMANDS = [
     BotCommand("stats", "查看统计数据"),
     BotCommand("feedstatus", "查看自动转述状态"),
 ]
+if channel_broadcast_enabled():
+    COMMANDS.append(BotCommand("tochannel", "转述文本并发到通知频道"))
 
 async def post_init(application):
     # 启动连接自检：第一时间明确网络路径是否可用，避免静默失联
@@ -306,6 +309,8 @@ def main():
     app.add_handler(CommandHandler("setkey", set_key))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("feedstatus", feed_status_cmd))
+    if channel_broadcast_enabled():
+        app.add_handler(CommandHandler("tochannel", tochannel_cmd))
 
     # 普通聊天 Handler
     chat_filters = (filters.TEXT & (~filters.COMMAND)) | filters.PHOTO | filters.Document.IMAGE | filters.Sticker.ALL
